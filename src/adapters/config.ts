@@ -173,6 +173,15 @@ export const TUNABLES = {
    */
   STOP_OPEN_MAX: 5,
   /**
+   * NOTICING AT A STOP (2026-11-26, `claude-code/noticing.ts`; an experiment,
+   * lightly held): on unless the configuration says `"noticing": {"enabled":
+   * false}`. Calibrated before it shipped on (adapter NOTES, 2026-11-26).
+   * Revert: false.
+   */
+  NOTICING_ON: true,
+  /** A session's noticing row untouched this many days is deleted (a new session's first row prunes). */
+  NOTICING_ROW_DAYS: 30,
+  /**
    * A plain reminder's handle — the memory's title or first line — is clipped
    * to this many characters in the line a person reads (2026-09-26). One
    * glance's worth: a longer title is a paragraph, and the memory's id rides
@@ -251,6 +260,26 @@ export const TUNABLES = {
    */
   DESKTOP_ASK_CALLS: 3,
   DESKTOP_ASK_AFTER_MS: 20 * 60_000,
+  /**
+   * CODEX'S `additionalContextLimit` (CX2, 2026-11-09), in Codex's approximate
+   * TOKENS, written onto our SessionStart and UserPromptSubmit hooks in
+   * `hooks.json` (`codex/wire.ts`). Codex spills `additionalContext` past
+   * ~2,500 tokens to a file with a preview (codex-rs `HookHandlerConfig`,
+   * "Unset uses 2,500 tokens; `0` disables spilling"); our envelope is held to
+   * `HOST_OUTPUT_CHARS` (about 2,500 tokens), so this sits well above it. It is
+   * part of Codex's trust hash: changing it asks the person to approve again.
+   */
+  CODEX_CONTEXT_LIMIT_TOKENS: 8_000,
+  /**
+   * The `timeout` (seconds) on our Codex hooks. SessionEnd's is clamped to 3 s
+   * by Codex itself (measured 11-09: "clamping SessionEnd hook timeout to
+   * 3s"); its heavy work is the detached worker's, as Claude Code's is.
+   */
+  CODEX_HOOK_TIMEOUT_S: 30,
+  /** SessionEnd's `timeout`: Codex's own 3 s clamp, written as it is so Codex prints no clamp warning. */
+  CODEX_SESSION_END_TIMEOUT_S: 3,
+  /** What `doctor` calls a recent Codex session, for its "a transcript was readable" line. */
+  CODEX_RECENT_DAYS: 14,
   // The Stop ask's pacing is NOT here: two pacers on one blocked moment drew
   // about a dozen asks in 13 owner turns (2026-09-04). The one pacer lives in
   // `self/tunables.ts` (FIRST_ASK_* / REASK_*).
@@ -399,6 +428,21 @@ export interface AdapterConfig {
    */
   readonly debug?: { readonly nightTranscripts?: boolean };
   /**
+   * NOTICING (2026-11-26, `claude-code/noticing.ts`): `enabled` turns the
+   * Stop's counts-only line on or off (absent: `TUNABLES.NOTICING_ON`);
+   * `bashPatterns` are the owner's extra regular expressions for a shell
+   * command that READS (counted as pages), `bashOutgoing` for one that SENDS
+   * (counted as posts), each tested against the whole command. Read
+   * leniently: a bad field or a pattern that does not compile costs itself
+   * and is named in `ignored`, never the configuration.
+   */
+  readonly noticing?: {
+    readonly enabled?: boolean;
+    readonly bashPatterns?: readonly string[];
+    readonly bashOutgoing?: readonly string[];
+    readonly ignored?: readonly string[];
+  };
+  /**
    * THE DAILY UPDATE CHECK (U1b, 2026-10-28): `"updateCheck": false` turns it
    * off — no request to registry.npmjs.org, and no update line in any wake
    * (`adapters/update-check.ts`). The durable switch /privacy names first,
@@ -409,6 +453,17 @@ export interface AdapterConfig {
    * ("off", "no", "0" and 0 are read as false too.)
    */
   readonly updateCheck?: false;
+  /**
+   * THE MORNING SHARE, as the host wants it (2026-11-13, an experiment,
+   * lightly held; `CounterpartOptions.shares` / `sharesPerWeek`): `"shares":
+   * "off"` and the night's reflection offers no share; `"sharesPerWeek": n`
+   * caps the shares offered over the last 7 calendar days (0 is off). A product on hosted sets
+   * them through `createApp`, which writes them here for the worker's night.
+   * Read leniently and quietly: only `"off"`/`"on"` and a number of zero or
+   * more are read; anything else is ignored. Absent: on, no cap.
+   */
+  readonly shares?: "on" | "off";
+  readonly sharesPerWeek?: number;
   /**
    * SETTINGS THIS BUILD NO LONGER READS, phrased for a person — e.g.
    * `"credentialsFile" is no longer used …`. Present only when the file named
@@ -475,7 +530,10 @@ export function loadConfig(raw: unknown): LoadedConfig {
     dreaming?: { model?: string; timeoutMs?: number; maxTurns?: number; ignored?: string[] };
     retention?: { afterWriteUpDays?: number; maxDays?: number; ignored?: string[] };
     debug?: { nightTranscripts?: boolean };
+    noticing?: { enabled?: boolean; bashPatterns?: string[]; bashOutgoing?: string[]; ignored?: string[] };
     updateCheck?: false;
+    shares?: "on" | "off";
+    sharesPerWeek?: number;
     retired?: string[];
     timeZone?: string;
     timeZoneUnknown?: string;
@@ -659,6 +717,10 @@ export function loadConfig(raw: unknown): LoadedConfig {
   if (typeof debug === "object" && debug !== null && !Array.isArray(debug)) {
     out.debug = (debug as Record<string, unknown>)["nightTranscripts"] === true ? { nightTranscripts: true } : {};
   }
+  // NOTICING (2026-11-26): lenient, like `dreaming`. Nothing here ever sets
+  // `unreadable`.
+  const noticing = rec["noticing"];
+  if (noticing !== undefined) out.noticing = readNoticing(noticing);
   // THE UPDATE CHECK'S SWITCH (U1b): lenient. `false`, `0`, and the words
   // `COUNTERPARTS_UPDATE_CHECK` takes ("off", "false", "0", "no", "disable",
   // "disabled") all mean off; anything else is ignored, never refused.
@@ -670,6 +732,11 @@ export function loadConfig(raw: unknown): LoadedConfig {
   ) {
     out.updateCheck = false;
   }
+  // THE MORNING SHARE (2026-11-13): lenient and quiet, like the update check.
+  const shares = rec["shares"];
+  if (shares === "off" || shares === "on") out.shares = shares;
+  const sharesPerWeek = rec["sharesPerWeek"];
+  if (typeof sharesPerWeek === "number" && Number.isFinite(sharesPerWeek) && sharesPerWeek >= 0) out.sharesPerWeek = Math.floor(sharesPerWeek);
   const identity = rec["identity"];
   if (identity !== undefined) {
     const i = identity as Record<string, unknown>;
@@ -828,6 +895,51 @@ function readDreaming(raw: unknown): { model?: string; timeoutMs?: number; maxTu
   }
   for (const key of Object.keys(d)) {
     if (key !== "model" && key !== "timeoutMs" && key !== "maxTurns") raws.push(`"dreaming.${key}" is not a setting this reads; it was ignored`);
+  }
+  return done();
+}
+
+/**
+ * The `noticing` block, read leniently (`AdapterConfig.noticing`). A pattern
+ * must be a string that compiles as a regular expression; any other is left
+ * out and named.
+ */
+function readNoticing(raw: unknown): { enabled?: boolean; bashPatterns?: string[]; bashOutgoing?: string[]; ignored?: string[] } {
+  const raws: string[] = [];
+  const out: { enabled?: boolean; bashPatterns?: string[]; bashOutgoing?: string[] } = {};
+  const done = (): typeof out & { ignored?: string[] } => (raws.length === 0 ? out : { ...out, ignored: tidy(raws) });
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    raws.push(`"noticing" was not an object; it was ignored`);
+    return done();
+  }
+  const n = raw as Record<string, unknown>;
+  const enabled = n["enabled"];
+  if (typeof enabled === "boolean") out.enabled = enabled;
+  else if (enabled !== undefined) raws.push(`"noticing.enabled" was ${JSON.stringify(enabled)}; using the default`);
+  for (const key of ["bashPatterns", "bashOutgoing"] as const) {
+    const list = n[key];
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) {
+      raws.push(`"noticing.${key}" was not a list; it was ignored`);
+      continue;
+    }
+    const kept: string[] = [];
+    for (const p of list as unknown[]) {
+      let ok = typeof p === "string" && p.length > 0;
+      if (ok) {
+        try {
+          new RegExp(p as string);
+        } catch {
+          ok = false;
+        }
+      }
+      if (ok) kept.push(p as string);
+      else raws.push(`a "noticing.${key}" entry was ${JSON.stringify(p)}, which is not a pattern; it was ignored`);
+    }
+    out[key] = kept;
+  }
+  for (const key of Object.keys(n)) {
+    if (key !== "enabled" && key !== "bashPatterns" && key !== "bashOutgoing") raws.push(`"noticing.${key}" is not a setting this reads; it was ignored`);
   }
   return done();
 }
@@ -1000,6 +1112,14 @@ function readSnapshots(raw: unknown): {
 export function pageWriterMode(config: AdapterConfig): PageWriterMode {
   if (config.observer === true) return "off";
   return config.pageWriter?.mode ?? "session";
+}
+
+/** The configuration's morning-share setting (2026-11-13), as `Counterpart.open` and `openServer` take it: only what the file set. */
+export function shareOptions(config: AdapterConfig): { shares?: "on" | "off"; sharesPerWeek?: number } {
+  return {
+    ...(config.shares === undefined ? {} : { shares: config.shares }),
+    ...(config.sharesPerWeek === undefined ? {} : { sharesPerWeek: config.sharesPerWeek }),
+  };
 }
 
 /**

@@ -31,12 +31,12 @@
  * transitions never stall a host-facing path, and every refusal has a name.
  */
 import type { Kind } from "../types.js";
-import { isKnownSession } from "../types.js";
+import { isKnownSession, settlesWhenOf } from "../types.js";
 import { strength } from "../physics/index.js";
 import type { UseTier } from "../physics/index.js";
 import type { ProseDoc, ProspectiveInput, ProspectiveRow, Store } from "../store/index.js";
 import { RECURRING_META, statusOf } from "../store/index.js";
-import { addDays, daysBetween, isDay, isRecurrence, occurrenceBetween, occurrenceOnOrAfter } from "../time.js";
+import { addDays, daySpan, daysBetween, isDay, isRecurrence, occurrenceBetween, occurrenceOnOrAfter } from "../time.js";
 import type { Recurrence } from "../time.js";
 import { derive } from "./derive.js";
 import type { DerivableMemory, DeriveReason, ExtractedDate, Prospectivity } from "./derive.js";
@@ -133,6 +133,38 @@ export function cueModeOf(doc: Pick<ProseDoc, "meta">): CueMode {
 }
 
 /**
+ * SOMEONE OWES IT (2026-11-18): what makes a dated memory past its day
+ * "overdue" rather than a fact whose day went by. Status planned or asked, an
+ * open thread (`unresolved: true`, or a settles-when not closed by
+ * `unresolved: false`, which is how a thread is closed), a plain reminder, or
+ * a repeat. A closed thread (`unresolved: false`) owes nothing from a plan
+ * status (2026-11-20): the night's close and the reflection's write only the
+ * flag, in place, and leave the status. Read by the shaped wake's Coming up, the `coming up` door and the
+ * `still open` door's dated list, so the three agree. Pure; wording and rank
+ * only: a past item nobody owes is still listed. A meta that will not parse is
+ * read as empty.
+ */
+export function owedOf(row: { readonly status: unknown; readonly meta: string | Readonly<Record<string, unknown>> | null | undefined }, repeats = false): boolean {
+  if (repeats) return true;
+  let meta: Readonly<Record<string, unknown>> = {};
+  if (typeof row.meta === "string") {
+    try {
+      const parsed = JSON.parse(row.meta) as unknown;
+      if (parsed !== null && typeof parsed === "object") meta = parsed as Record<string, unknown>;
+    } catch {
+      meta = {};
+    }
+  } else if (row.meta !== null && row.meta !== undefined) meta = row.meta;
+  const open = meta["unresolved"];
+  // A flag a close wrote (only a close writes `false`: the author's, the
+  // night's, the reflection's) outranks a plan status the close left on the
+  // row in place (2026-11-20).
+  if (open !== false && (statusOf(row.status) === "planned" || statusOf(row.status) === "asked")) return true;
+  if (open === true || (open !== false && settlesWhenOf(meta) !== null)) return true;
+  return cueModeOf({ meta }) === "plain" || (meta[RECURRING_META] !== undefined && meta[RECURRING_META] !== null);
+}
+
+/**
  * A PLAIN REMINDER DUE THE DAY A WAKE COMPOSED FOR `at` IS READ (2026-10-10):
  * plain, and dated `at` or the day after — the evening boundary's wake is
  * read the next morning, so a reminder due tomorrow is due the morning its
@@ -156,14 +188,18 @@ export function plainDueOn(item: { readonly eventDate?: string; readonly mode?: 
  * Within a tier, the nearest date first, in whole days either side of `at`: a
  * date in its grace days is as near as one the same number of days ahead. A
  * tie keeps the order it came in (the sort is stable; `arrivals()` hands them
- * by ramp x strength). Day dates only — `horizon()` offers nothing else; a
- * date that will not count sorts last in its tier. Pure.
+ * by ramp x strength). Day and range dates only — `horizon()` offers nothing
+ * else; a date that will not count sorts last in its tier. Pure.
  */
 export function byArrivingOrder(at: string): (a: Arrival, b: Arrival) => number {
   const tier = (x: Arrival): number => (plainDueOn(x, at) ? 0 : x.mode === "plain" ? 1 : 2);
   const away = (x: Arrival): number => {
-    const d = isDay(x.eventDate) && isDay(at) ? daysBetween(at, x.eventDate) : Number.POSITIVE_INFINITY;
-    return Math.abs(d);
+    // A range is as near as its nearer end, and none away inside itself (2026-11-16).
+    const span = isDay(at) ? daySpan(x.eventDate) : null;
+    if (span === null) return Number.POSITIVE_INFINITY;
+    if (span.first > at) return daysBetween(at, span.first);
+    if (span.last < at) return daysBetween(span.last, at);
+    return 0;
   };
   return (a, b) => tier(a) - tier(b) || away(a) - away(b);
 }
@@ -446,6 +482,14 @@ export interface HorizonResult {
    * …") so a dated item past the count is never silently missing.
    */
   readonly more: Arrival[];
+  /**
+   * WHAT THE LANE LEFT OUT AS TOLD (2026-11-18): the plain arrivals whose last
+   * beat was told and whose day is behind `at` (`toldForGood`), in the lane's
+   * order. Not the wake's (it doesn't say them again); the deliberate lookups
+   * (`coming up`, the still-open door's dated list) still list them, since
+   * nobody closed them and they are still owed.
+   */
+  readonly told: Arrival[];
   readonly reason: HorizonReason;
   readonly suppressedWholesale: boolean;
   readonly considered: ArrivalResult;
@@ -673,7 +717,8 @@ export class Prospective {
         // decided by COUNTERPARTS, lightly held): it is no longer arriving,
         // only "was due", and one cued out in its lead days leaves the lane
         // after its day instead of riding the whole grace week.
-        const pastQuiet = mode !== "plain" && w.precision === "day" && isDay(w.eventDate) && isDay(input.at) && w.eventDate < input.at;
+        // A range keeps them once its last day is behind it, as a day does (2026-11-16).
+        const pastQuiet = mode !== "plain" && (w.precision === "day" || w.precision === "range") && isDay(input.at) && w.lastDay < input.at;
         const brake = lane && !pastQuiet && braked !== null && CUE_ONLY_BRAKES.has(braked) ? null : braked;
         if (brake !== null) {
           suppressed.push({ memoryId: id, windowKey: w.key, reason: brake });
@@ -757,6 +802,7 @@ export class Prospective {
       return {
         items: [],
         more: [],
+        told: [],
         reason: "high-affect-previous-session",
         suppressedWholesale: true,
         considered,
@@ -764,9 +810,13 @@ export class Prospective {
     }
     // Tune question (c), 2026-09-26 — the owner's human-memory framing: people
     // date-fire DAY-precision things (trash day, a defense tomorrow). A month
-    // or a range lives as footnote warmth and context corroboration only; it
-    // still arrives as a cue every day of its window, it just never takes a
-    // wake line.
+    // lives as footnote warmth and context corroboration only; it still
+    // arrives as a cue every day of its window, it just never takes a wake
+    // line. A RANGE takes one since 2026-11-16 (Mike's go): a range names
+    // exactly which days, so it counts like a day item whose day runs from its
+    // first to its last — coming up before, due on each day inside, overdue
+    // after (`core/briefing.ts#horizonFor`). A trip on 16–18 Oct was missing
+    // from "Coming up" before, during and after it.
     //
     // A PLAIN reminder that has been TOLD leaves the lane (2026-09-29): it was
     // said outright on its day, and "Arriving:" for the grace week after is the
@@ -806,11 +856,14 @@ export class Prospective {
     // count and ids per reason, so a dated item that arrived and is not under
     // "Arriving:" can be traced to the rule that left it out.
     const excluded = { notDay: [] as string[], daily: [] as string[], told: [] as string[] };
+    const toldArrivals: Arrival[] = [];
     const offered = considered.arrivals.filter((a) => {
-      if (a.precision !== "day") excluded.notDay.push(a.memoryId);
+      if (a.precision !== "day" && a.precision !== "range") excluded.notDay.push(a.memoryId);
       else if (a.recurring === "daily") excluded.daily.push(a.memoryId);
-      else if (this.toldForGood(a, input.at)) excluded.told.push(a.memoryId);
-      else return true;
+      else if (this.toldForGood(a, input.at)) {
+        excluded.told.push(a.memoryId);
+        toldArrivals.push(a);
+      } else return true;
       return false;
     });
     if (excluded.notDay.length + excluded.daily.length + excluded.told.length > 0) {
@@ -835,7 +888,7 @@ export class Prospective {
       arrived: considered.arrivals.length,
       ids: items.map((i) => i.memoryId).join(","),
     });
-    return { items, more, reason, suppressedWholesale: false, considered };
+    return { items, more, told: toldArrivals.sort(byArrivingOrder(input.at)), reason, suppressedWholesale: false, considered };
   }
 
   // ── plain items: the one exception to "a cue, not a command" ──────────────
@@ -1119,7 +1172,9 @@ export class Prospective {
    *  written against. */
   private toldForGood(a: Arrival, at: string): boolean {
     if (a.mode !== "plain") return false;
-    if (a.precision === "day" && isDay(a.eventDate) && isDay(at) && a.eventDate >= at) return false;
+    // On its own day — or any day of its range (2026-11-16) — it stays.
+    const span = a.precision === "month" || !isDay(at) ? null : daySpan(a.eventDate);
+    if (span !== null && span.last >= at) return false;
     return this.plainTold(a.memoryId, a.windowKey, a.precision === "day" ? "day" : "last-day");
   }
 

@@ -1,6 +1,6 @@
 /** The readings: `status`, `doctor`, `probe`, `fired`, `log` and `coverage` (moved out of `commands.ts`, 2026-10-11). */
 import { existsSync, statSync } from "node:fs";
-import { isDay, localDate, localTime, resolveZone, todayIn } from "../../core/time.js";
+import { isDay, localDate, localTime, resolveZone, startOfLocalDay, todayIn } from "../../core/time.js";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { BOUNDARY_EVENT, MCP_RECALL_EVENT, RECALL_CREDIT_EVENT, RECALL_DECISION_EVENT, RECALL_RATED_EVENT } from "../../core/counterpart.js";
@@ -36,11 +36,13 @@ import { defaultConfigPath } from "../config-path.js";
 import type { ConfigChoice } from "../config-path.js";
 // The what-fired reading, shared with `doctor` and the dashboard's health panel
 // so the three surfaces cannot disagree about what "silent" means.
-import { STATE_MEANING, STATE_ORDER, firedReport } from "../fired.js";
+import { FIRED_DAYS, STATE_MEANING, STATE_ORDER, daysBefore, firedReport } from "../fired.js";
 import type { FiredReport, FiredState } from "../fired.js";
 // The short view over the same reading: one line per memory mechanism.
 import { MEMORY_MECHANISMS, mechanismsLines, consoleVerdicts, plumbingLine, readMechanism, settledReading } from "./mechanisms.js";
 import type { SettledReading } from "./mechanisms.js";
+import { noticingConsoleLine, noticingTotals } from "../claude-code/noticing.js";
+import type { NoticingTotals } from "../claude-code/noticing.js";
 // The process log `log` prints (`adapters/log/`).
 import { LOG_DAYS, logDates, readLog } from "../log/index.js";
 import type { LogEntry } from "../log/index.js";
@@ -88,6 +90,9 @@ import {
 import type { Io, Parsed } from "./commands-shared.js";
 import { STORE_STARTED_KEY, STORE_PREVIOUS_PARKED_KEY } from "./commands-start-fresh.js";
 import { isTold, starterNotes } from "../../core/told.js";
+import { codexFindings } from "../codex/doctor.js";
+import { codexHome } from "./codex.js";
+import { BIN as CLI_BIN } from "./install.js";
 
 // ── status ──────────────────────────────────────────────────────────────────
 
@@ -201,6 +206,14 @@ export function firedCommand(
     } catch {
       settled = undefined;
     }
+    // Noticing at Stops (2026-11-26, `claude-code/noticing.ts`): the sessions'
+    // rows changed inside the console's seven calendar days.
+    let noticing: NoticingTotals | undefined;
+    try {
+      noticing = noticingTotals(store, startOfLocalDay(daysBefore(today, FIRED_DAYS - 1), store.zone()));
+    } catch {
+      noticing = undefined;
+    }
     if (json) {
       const verdicts = consoleVerdicts(store, today);
       const byId = new Map(report.rows.map((r) => [r.id, r]));
@@ -211,11 +224,12 @@ export function firedCommand(
           mechanisms: MEMORY_MECHANISMS.map((m) => ({ name: m.name, group: m.group, ...readMechanism(m, verdicts, (id) => byId.get(id)) })),
           plumbing: plumbingLine(report),
           settled: settled ?? null,
+          noticing: noticing ?? null,
         }),
       );
       return EXIT.ok;
     }
-    for (const line of all ? firedLines(report, true) : mechanismsLines(report, consoleVerdicts(store, today), settled)) io.out(line);
+    for (const line of all ? firedLines(report, true) : mechanismsLines(report, consoleVerdicts(store, today), settled, noticing === undefined ? undefined : noticingConsoleLine(noticing))) io.out(line);
     return EXIT.ok;
   } finally {
     store.close();
@@ -829,14 +843,19 @@ export const DOCTOR_RED_EXIT = 1;
  * when there is no PATH to search, which the fix line reads as "not looked".
  */
 function claudeOnPath(env: Record<string, string | undefined>): boolean | null {
+  return onPath("claude", env);
+}
+
+/** The same walk for any executable's name (`codex` since CX2). */
+function onPath(name: string, env: Record<string, string | undefined>): boolean | null {
   const path = env["PATH"] ?? env["Path"];
   if (path === undefined || path.trim().length === 0) return null;
-  // Windows: `claude.exe` or npm's `claude.cmd`, and no exec bit to read (W1).
-  if (process.platform === "win32") return whichOnPath("claude", env) !== null;
+  // Windows: `<name>.exe` or npm's `<name>.cmd`, and no exec bit to read (W1).
+  if (process.platform === "win32") return whichOnPath(name, env) !== null;
   for (const dir of path.split(delimiter)) {
     if (dir.length === 0) continue;
     try {
-      const st = statSync(join(dir, "claude"));
+      const st = statSync(join(dir, name));
       if (st.isFile() && (st.mode & 0o111) !== 0) return true;
     } catch {
       /* not here */
@@ -984,7 +1003,7 @@ export function doctorCommand(
         } else if (open?.migration === undefined || !isStoreError(err, "STORE_UNINITIALIZED")) throw err;
       }
     }
-    const findings = doctorFindings({
+    const claudeFindings = doctorFindings({
       configPath,
       configReason: reason,
       ...(unreadableKeys === undefined ? {} : { configUnreadableKeys: unreadableKeys }),
@@ -1026,6 +1045,12 @@ export function doctorCommand(
       install: installRoute(env),
       ...(open === undefined ? {} : { open }),
     });
+    // CODEX (CX2, 2026-11-09): its lines when anything of ours is in its
+    // files, and none otherwise — reads of Codex's files, never a run of it.
+    const findings = [
+      ...claudeFindings,
+      ...codexFindings({ codexHome: codexHome(home ?? homedir(), env), codexOnPath: onPath("codex", env), cli: CLI_BIN.cli }),
+    ];
     if (parsed.flags["json"] === true) {
       io.out(JSON.stringify(reportJson(findings, today), null, 2));
     } else {

@@ -49,11 +49,27 @@ Save with `remember` while it's fresh, put dates in `eventDate`, mark open thing
 
 - Save while it's fresh: when something matters, `remember` it then, one idea per call, in your own words. Keep the exact words when the words matter.
 - A date to come back to goes in `eventDate`, not just the text, or it never comes back. Four shapes: a day "2026-10-15", a month "2026-10", a range "2026-10-20..2026-10-31", or a year. Add `recurring` for a date that repeats.
-- Something open: `unresolved: true`, with `settlesWhen` naming what would settle it. It stays on the still-open list, and the night can close it once a memory shows it happened.
+- Something open, meaning something is blocked on it (a decision needed from the person, a promise, a dated check; not curiosity about how something went): `unresolved: true`, with `settlesWhen` naming what would settle it. It stays on the still-open list, and the night can close it once a memory shows it happened.
 - When a memory turns out wrong: `updates` with its id and `how: "corrected"`. When it was true then and has changed: `how: "changed"` (the default), and the old one is shown as earlier. A real disagreement: `how: "open"`, and both stay.
 - Before saying "I don't remember", ask `recall` once, and try other words before saying it's gone.
 - [local] At the end of a session in Claude Code, the Stop ask asks for the write-up: memories through `session_end`, and the session's own account through `chapter`. Write it honestly, including what didn't go well.
 - [hosted] Nothing tells this memory when a chat ends, so `remember` as things come up, and write a `chapter` when the chat is wrapping up.
+
+## Fields
+
+All `remember` and `session_end` fields: `salience`, date shapes, `about`, `feelings`, closing open things.
+
+Both `remember` and each `session_end` entry take these. A field that can't be read is left out and named in the answer (dropped), and a value read as something else is said (readAs); the memory is always kept.
+
+- `salience`, 0-1, is how much it caught your attention, not what category it is. Leave it unset for a routine work event (merged, deployed) or an ordinary work fact or step: a default by what it is about applies, and fading chooses what stays. 0.3 a reading you only skimmed; 0.4 or more for what struck you or changed how you'll work; 0.5 a lesson or decision; 0.7 something they told you about their life, or a moment that moved you; 0.9 rare. Their rulings, preferences and corrections stay high even about work. It is a floor: it can raise how strongly a memory is held, never lower it.
+- `eventDate` is a future date the memory should come back on: a day "2026-10-15", a month "2026-10", a range "2026-10-20..2026-10-31", a year "2026" (a year alone never comes back on its own), or words like "next Friday" or "late October", read from the field alone and said back as the date. A date written only in the text is never read. Set it to null on a revision to drop it. When a dated thing moves or is cancelled, revise it: `updates` with the old memory's id and the new `eventDate` (null for a cancel), not a new memory beside it, or the old date still comes back.
+- `remind: "plain"` says it plainly on the day: something to do, or something they asked to be told. Otherwise it is quiet, and may surface as a footnote around the date. `recurring` ("daily", "weekly", "monthly", "yearly") repeats a date that is one day, counted from that day: a birthday is its date, yearly.
+- `occurredOn` is when it happened, in the same shapes, or in words like "yesterday" or "last Tuesday". A past date is this, never an `eventDate`.
+- `about`: me (who I am), us (the two of you), owner (them as a person), work (this project's own), world (anything else). Mark anything personal owner or us. Only me and us can become part of who I am. [local] Marked owner or us, it reaches every folder; unmarked, a fact counts as this folder's work, and a skill left unmarked is craft and reaches every folder.
+- `feelings`: one string per feeling, "self: relieved — the test passed" or "owner: frustrated — the build broke again": whose, one feeling word, then what carried it. Mixed feelings are several. A word off the wheel is placed on one of seven cores (happy, warm, calm, curious, sad, uneasy, angry) and kept as your word; one nothing can place is left out and said. The strongest feeling holds a memory higher and slows its fading.
+- `traits`, rare: how you acted, as "bold — what showed it", one pole of careful/bold, agreeable/candid, guarded/open, focused/curious, following/initiating, inward/outward or serious/playful. Shown on the dashboard only.
+- `unresolved: true` only when something is blocked on it: a decision you need from them, a promise, a dated check. Never curiosity about how something went. To close one: `updates` its id with `unresolved: false`. A dated one: `updates` its id with its `eventDate` set to null. A repeating reminder done just this once: `updates` its id with `status: "done"` and no date.
+- `saidBy` is who said it: owner, self, or inferred (your own reading). `status` is done, planned (decided, not done), proposed (not decided) or asked (a question or request of yours still waiting on them, not one they asked you; while open, it is raised to them). A plan written as done is wrong: it is planned.
 
 ## Nights and dreams
 
@@ -70,7 +86,7 @@ A night pass runs day's end, a dream and a reflection, set to `auto`, `ask` or `
 
 ## Seeing and changing what's kept
 
-Look with `recall` or `self_page`, correct with `updates`; `remember`'s `remove` deletes one, with a day to undo.
+Look with `recall` or `self_page`, correct with `updates`, and delete one memory with a day to undo.
 
 - Ask the memory: `recall` with a question and a mode, or a memory's id or exact title as `handle` to read it whole. [local] From a terminal: `counterparts ask "…"`.
 - The self page, the "Who I am" the wake opens with: the `self_page` tool reads it, and writes it whole when something about you will still be true next month. [local] `counterparts self-page` shows it, and `counterparts self-page --versions` lists earlier versions.
@@ -79,7 +95,9 @@ Look with `recall` or `self_page`, correct with `updates`; `remember`'s `remove`
 - [local] `counterparts remove <id>` shows what would go; with `--confirm` it asks them to type the id back, then deletes that memory for good. It needs a terminal, and it is the person's to run. `--confirm` also finishes a memory deleted in chat, at once.
 - [local] `counterparts delete conversation-text`, `counterparts delete backups` or `counterparts delete activity-log` deletes one kind of data and nothing else (since 0.3.21).
 - [local] `counterparts settle` lists memories that disagree and how each pair was settled; `counterparts core` lists what became part of who I am, and `counterparts core --demote <id>` sends one back.
-- Delete one memory: `remember` with `remove` and the memory's id, on a memory shown in this conversation, after saying which one. It's hidden at once and erased after 24 hours. `remove` with `undo: true` brings it back before then, and recall's handle `deleted` lists what's waiting.
+- Delete one memory, on a memory shown in this conversation, after saying which one. It's hidden at once and erased after 24 hours, and recall's handle `deleted` lists what's waiting.
+- [local] `remember` with `remove` and the memory's id deletes it; `remove` with `undo: true` brings it back before then.
+- [hosted] The `delete_memory` tool with the memory's id deletes it; `undo: true` brings it back before then.
 
 ## Export, backup, uninstall
 
@@ -105,6 +123,16 @@ If something seems off (no wake, no night), check before guessing: `status`, and
 - [local] `counterparts install --host claude-desktop` connects Claude Desktop's chat to the same memory. Desktop's chat has no hooks: the `wake` tool starts each chat, there are no footnotes, and the write-up is asked on a tool result once a chat has gone on a while.
 - [hosted] The account page lists the connected AIs, with when each was last used, and disconnects one.
 - A tool that refuses says why and what to do. Pass that on in plain words, don't retry blindly.
+
+## Codex (new)
+
+[local] `counterparts connect --host codex` lets Codex read this memory as itself.
+
+- [local] `counterparts connect --host codex` adds four hooks to Codex's hooks.json and the memory server to its config.toml (in ~/.codex, or CODEX_HOME). The person then approves the hooks once in Codex's /hooks and restarts Codex; until then the tools work and the hooks are skipped. `counterparts doctor` says which hooks are approved.
+- What works there: a wake at the start of each session, recall on each prompt, the end-of-session ask, and each turn kept for write-up. Memories written there are labelled with Codex and the model.
+- Codex's model reads this memory as itself, not as the counterpart whose memory it is: the self page is shown for history, and it writes in its own voice. A memory it marks "about: me" is kept as its own note, never the counterpart's self, and one it marks "about: us" as its own note about it and the person, never the counterpart's us. It can't write the self page, dream, reflect or hold the first meeting.
+- No nights run in Codex: dreams and reflection stay in Claude Code. A Codex that Claude Code itself starts (the Codex plugin's rescue or review) does nothing, since Claude Code already records that work.
+- [local] `counterparts disconnect --host codex` takes out only what connect put in. Windows isn't wired for Codex yet.
 
 ## Hosted
 

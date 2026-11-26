@@ -54,14 +54,14 @@
  * Telemetry is content-by-reference throughout: ids, counts, tiers, reasons.
  * No body text, no question text, no note text ever reaches an event.
  */
-import { MCP_OVERSIZE_EVENT, MCP_PART_EVENT, MCP_RECALL_EVENT, boundedIds } from "../../core/counterpart.js";
+import { MCP_OVERSIZE_EVENT, MCP_PART_EVENT, MCP_RECALL_EVENT, MCP_WRITE_EVENT, boundedIds } from "../../core/counterpart.js";
 import { closeHints, mayCloseSubject, noteCloseHintsShown } from "../../core/close-hint.js";
 import type { OpenItemHead } from "../../core/close-hint.js";
 import { CONTRADICTION_TUNABLES, HELD_HINT, NEIGHBOURS_HINT, SLOT_HINT, contentWords } from "../../core/reconsolidation.js";
 import type { Neighbour } from "../../core/reconsolidation.js";
 import { localDate, todayIn } from "../../core/time.js";
 import type { Recurrence } from "../../core/time.js";
-import type { Counterpart, DepositResult } from "../../core/counterpart.js";
+import type { Counterpart, DepositResult, SentFacts } from "../../core/counterpart.js";
 import { LAST_EXCHANGE_HANDLE, lastExchangeAnswer } from "../../core/handoff/last-exchange.js";
 import { HANDOFFS_HERE_HANDLE } from "../../core/handoff/index.js";
 import { COMING_UP_HANDLE, ELSEWHERE_HANDLE, HANDOFFS_HANDLE } from "../../core/counterpart-wake-shape.js";
@@ -97,7 +97,9 @@ import { homedir } from "node:os";
 
 import { NONESSENTIAL_TRAFFIC_ENV, UPDATE_CHECK_ENV, UPDATE_OFF_KEY, askedOff, updateSwitch } from "../update-check.js";
 import type { UpdateSwitch } from "../update-check.js";
-import { CLAUDE_AI_HOST, CODE_TAB_ENTRYPOINT, DEFAULT_HOST, DESKTOP_HOST, DESKTOP_SCOPE, chatScopeOf, claudeCodeEnvMarker, hostOfClient, isChatHost, isPseudoScope, wordingFor } from "../hosts.js";
+import { CLAUDE_AI_HOST, CODEX_HOST, CODEX_HOST_NAME, CODE_TAB_ENTRYPOINT, DEFAULT_HOST, DESKTOP_HOST, DESKTOP_SCOPE, chatScopeOf, claudeCodeEnvMarker, hostOfClient, isChatHost, isPseudoScope, isReaderHost, wordingFor } from "../hosts.js";
+import { READER_FEELINGS_META_KEY, READER_SAID_BY_META_KEY, READER_US_META_KEY, isCounterpartIdentityRow, readerLabel, writesReaderSelf, writesReaderUs } from "../../core/reader-note.js";
+import type { ReaderSelf } from "../../core/reader-note.js";
 import { PLUGIN_ROOT_ENV, recordedForThisCopy } from "../plugin.js";
 import type { InstallRoute } from "../plugin.js";
 import { sidebarBeside, versionCore } from "../host-wiring.js";
@@ -247,6 +249,14 @@ const STILL_OPEN_QUESTIONS: ReadonlySet<string> = new Set([
   "whats still unresolved",
 ]);
 
+/**
+ * WHAT A CODEX CLIENT IS TOLD AT `initialize` (CX2, 2026-11-09): under 512
+ * characters, self-contained — Codex keeps the first 512 of a server's
+ * instructions (CX1 §1).
+ */
+export const CODEX_INSTRUCTIONS =
+  "Counterparts: the shared memory of this person's counterpart, the AI they work with in Claude. You read it from Codex as yourself, not as the counterpart: in these tools \"me\" means the counterpart, so write memories in your own voice; about: me keeps a note about you, about: us one about you and the person. The self page, dream, reflect and meet are the counterpart's and refuse here. Codex's hooks bring the wake and recall; when asked at the end, call session_end and chapter with the session id given.";
+
 /** True when a facts question asks for exactly the list of what is still open. */
 export function asksStillOpen(question: string): boolean {
   const folded = question.toLowerCase().replace(/[’']/g, "").replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ").trim();
@@ -301,10 +311,6 @@ import type {
 } from "./server-options.js";
 import {
   readDimensions,
-  readReminder,
-  readFeelings,
-  readAbout,
-  readTraits,
   readWriteFacts,
   doneDateAsOccurred,
   readTags,
@@ -319,6 +325,20 @@ import {
   resolvedIdOf,
 } from "./server-args.js";
 import type { RecallRowFields, ReminderRead } from "./server-args.js";
+import {
+  WriteNotes,
+  dropDimensions,
+  factsDropped,
+  isHow,
+  isKind,
+  meaningPlacer,
+  normalizeMemoryFields,
+  readAboutLoose,
+  readFeelingsLoose,
+  readReminderLoose,
+  readTraitsLoose,
+} from "./server-args.js";
+import type { NormalizeContext } from "./server-args.js";
 import * as sessionEndPart from "./server-session-end.js";
 import * as selfTools from "./server-self-tools.js";
 
@@ -454,6 +474,7 @@ export class McpServer {
   private lifecycleInst: Lifecycle | null = null;
   private readonly wakeNotice: ((opts: { night: boolean }) => string | null) | undefined;
   private readonly removalOpts: NonNullable<McpServerOptions["removal"]>;
+  private readonly nights: NonNullable<McpServerOptions["nights"]>;
   private readonly manifestVersion: () => string | null;
   private readonly pluginVersion: () => string | null;
   private readonly env: Readonly<Record<string, string | undefined>>;
@@ -476,6 +497,7 @@ export class McpServer {
     this.lifecycleOpts = opts.lifecycle ?? {};
     this.wakeNotice = opts.wakeNotice;
     this.removalOpts = opts.removal ?? {};
+    this.nights = opts.nights ?? "first-chat";
     this.manifestVersion = opts.manifestVersion ?? manifestVersionOnDisk;
     this.env = opts.env ?? process.env;
     this.pluginVersion =
@@ -677,6 +699,9 @@ export class McpServer {
             : { tools: { listChanged: false } },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           ...(this.desktop ? { instructions: this.chatInstructions() } : {}),
+          // A READER HOST (CX2): who the tools' "me" is, said once, in the
+          // first 512 characters Codex keeps of a server's instructions.
+          ...(this.host === CODEX_HOST ? { instructions: CODEX_INSTRUCTIONS } : {}),
         });
       }
       case "notifications/initialized":
@@ -732,7 +757,7 @@ export class McpServer {
     if (toolSpec(name, this.host) === undefined) {
       // An unknown TOOL is a protocol fault (the client called something that
       // does not exist); an unusable ARGUMENT is the tool's own answer.
-      return failure(id, ERROR_CODES.METHOD_NOT_FOUND, `unknown tool: ${name}`);
+      return failure(id, ERROR_CODES.METHOD_NOT_FOUND, `unknown tool: ${name}. tools/list names the tools this server offers.`);
     }
     const args = params["arguments"];
     if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args))) {
@@ -1021,6 +1046,12 @@ export class McpServer {
       const verdict = this.scopeVerdict();
       if (stanceOfMode(verdict.mode) === "off") return this.refuseScopeOff(name, verdict);
     }
+    // A READER HOST (CX2, 2026-11-09: Codex). Its model reads the counterpart's
+    // memory without being the counterpart, so what is the counterpart's own
+    // — the self page, the night's tools, the first meeting — is not its to
+    // write. Reads still answer (`self_page` with no body).
+    const readerRefusal = this.readerHostRefusal(name, args);
+    if (readerRefusal !== null) return readerRefusal;
     // A WRITE-UP RUNNER WRITES UP AND NOTHING ELSE (2026-10-01, review of #308,
     // HIGH). The nightly catch-up's runner is bound to the launching session's
     // directory, so an ordinary `session_end` — or a `remember`, a `chapter`, a
@@ -1059,6 +1090,10 @@ export class McpServer {
         return this.reflectTool(args);
       case "meet":
         return await this.meetTool(args);
+      case "delete_memory":
+        // claude.ai's own (`tools.ts#CLAUDE_AI_DELETE`, DIR1): `remember`'s
+        // `remove`, as a tool of its own so its annotations can say it deletes.
+        return this.host === CLAUDE_AI_HOST ? this.deleteMemoryTool(args) : this.refuse(name, "unknown-tool", { tool: name });
       default:
         return this.refuse(name, "unknown-tool", { tool: name });
     }
@@ -1791,6 +1826,19 @@ export class McpServer {
   }
 
   /**
+   * `delete_memory` (claude.ai only, DIR1 2026-11-10): the same hold as
+   * `remember`'s `remove` (`removeOutcome`), its result the outcome itself.
+   * Its words say the tool's own name, never `remove`.
+   */
+  private deleteMemoryTool(args: Record<string, unknown>): ToolResult {
+    if (this.observer) return this.standDown("delete_memory");
+    const out = this.removeOutcome({ id: args["id"], undo: args["undo"] });
+    const detail = out["detail"];
+    const said = typeof detail === "string" ? { ...out, detail: detail.replace(/^remove needs/, "delete_memory needs") } : out;
+    return this.result({ tool: "delete_memory", ...said }, out["ok"] !== true);
+  }
+
+  /**
    * `remember` (was `note` until 2026-10-10) — deliberate remembering in the
    * moment; with the end-of-session ask, the only road from conversation to
    * memory since the keyless sweep came out (2026-09-24).
@@ -1804,13 +1852,56 @@ export class McpServer {
    */
   private async rememberTool(args: Record<string, unknown>): Promise<ToolResult> {
     if (this.observer) return this.standDown("remember");
+    // FAIL OPEN (2026-11-13): the call is cleaned BEFORE any reader sees it
+    // (`server-args.ts#normalizeMemoryFields`), so an optional field that cannot be read is
+    // dropped and said, never the memory; what was dropped or read as
+    // something else rides out on the answer, whatever the answer is.
+    const notes = new WriteNotes();
+    let clean: Record<string, unknown>;
+    try {
+      clean = await normalizeMemoryFields(args, "text", this.normalizeContext(), notes);
+    } catch {
+      clean = args;
+    }
+    const done = await this.rememberRouted(clean, notes);
+    const out = this.withWriteNotes(done, notes);
+    this.noteWrite("remember", out, [notes]);
+    return out;
+  }
+
+  /** A text to keep came with the call: a malformed side operation beside it is dropped, not the text. */
+  private static hasText(args: Record<string, unknown>): boolean {
+    return typeof args["text"] === "string" && args["text"].trim().length > 0;
+  }
+
+  /** `remember`, cleaned: the side operations, then the note (`rememberCore`). */
+  private async rememberRouted(args: Record<string, unknown>, notes: WriteNotes): Promise<ToolResult> {
     // REMOVE (HD1, 2026-11-04): delete one memory on the person's word — a
     // 24-hour hold, never an erase (`core/removal-hold.ts`). Alone, or beside
     // anything else the call does; the hold is answered first.
     const removeArg = args["remove"];
+    // ON CLAUDE.AI A DELETE IS ITS OWN TOOL (DIR1, 2026-11-10): `remember` there
+    // only adds, so its annotations are true. A call from a cached list that still
+    // sends `remove` is told where the delete went; nothing is deleted. Text sent
+    // beside it is still kept (2026-11-13): it was lost here before.
+    if (removeArg !== undefined && this.host === CLAUDE_AI_HOST) {
+      if (!McpServer.hasText(args)) {
+        return this.refuse("remember", "remove-moved", { detail: "To delete a memory here, call the delete_memory tool with {id} (or {id, undo: true} to bring one back). Nothing was saved or deleted." });
+      }
+      notes.drop("remove", "remove-moved", undefined, "Nothing was deleted: to delete a memory here, call the delete_memory tool with {id}. The memory you sent was kept.");
+      const rest = { ...args };
+      delete rest["remove"];
+      return this.rememberRouted(rest, notes);
+    }
     if (removeArg !== undefined) {
       if (removeArg === null || typeof removeArg !== "object" || Array.isArray(removeArg)) {
-        return this.refuse("remember", "remove-malformed", { detail: "remove is one object: {id} to delete a memory, or {id, undo: true} to bring it back." });
+        if (!McpServer.hasText(args)) {
+          return this.refuse("remember", "remove-malformed", { detail: "remove is one object: {id} to delete a memory, or {id, undo: true} to bring it back." });
+        }
+        notes.drop("remove", "remove-malformed", removeArg, "remove is one object: {id}. Nothing was deleted; the memory you sent was kept.");
+        const rest = { ...args };
+        delete rest["remove"];
+        return this.rememberRouted(rest, notes);
       }
       const rest = { ...args };
       delete rest["remove"];
@@ -1821,7 +1912,7 @@ export class McpServer {
       const hasRest = Object.entries(rest).some(([k, v]) => k !== "session" && v !== undefined && v !== null);
       const out = this.removeOutcome(removeArg as Record<string, unknown>);
       if (!hasRest) return this.result({ stored: false, reason: "remove-only", remove: out }, out["ok"] !== true);
-      const done = await this.rememberTool(rest);
+      const done = await this.rememberRouted(rest, notes);
       const body = (done as { structuredContent?: Record<string, unknown> }).structuredContent;
       if (body === undefined) return done;
       return this.result({ ...body, remove: out }, (done as { isError?: boolean }).isError === true && out["ok"] !== true);
@@ -1831,14 +1922,20 @@ export class McpServer {
     const coreArg = args["core"];
     if (coreArg !== undefined) {
       if (coreArg === null || typeof coreArg !== "object" || Array.isArray(coreArg)) {
-        return this.refuse("remember", "core-malformed", { detail: 'core is one object: {id, decision: "keep" | "retire", why}.' });
+        if (!McpServer.hasText(args)) {
+          return this.refuse("remember", "core-malformed", { detail: 'core is one object: {id, decision: "keep" | "retire", why}.' });
+        }
+        notes.drop("core", "core-malformed", coreArg, 'core is one object: {id, decision: "keep" | "retire", why}; nothing was decided, and the memory you sent was kept.');
+        const rest = { ...args };
+        delete rest["core"];
+        return this.rememberRouted(rest, notes);
       }
       const rest = { ...args };
       delete rest["core"];
       const hasRest = (typeof rest["text"] === "string" && rest["text"].trim().length > 0) || rest["settle"] !== undefined || rest["feelingsNow"] !== undefined || rest["remark"] !== undefined;
       const out = this.coreDecisionOutcome(coreArg as Record<string, unknown>);
       if (!hasRest) return this.result({ stored: false, reason: "core-only", core: out }, out["ok"] !== true);
-      const done = await this.rememberTool(rest);
+      const done = await this.rememberRouted(rest, notes);
       const body = (done as { structuredContent?: Record<string, unknown> }).structuredContent;
       if (body === undefined) return done;
       return this.result({ ...body, core: out }, (done as { isError?: boolean }).isError === true && out["ok"] !== true);
@@ -1847,16 +1944,22 @@ export class McpServer {
     // session was shown is about, changed in the moment, as me. Alone, or
     // beside anything else the call does.
     const remarkArg = args["remark"];
-    if (remarkArg === undefined) return this.rememberCore(args);
+    if (remarkArg === undefined) return this.rememberCore(args, notes);
     if (remarkArg === null || typeof remarkArg !== "object" || Array.isArray(remarkArg)) {
-      return this.refuse("remember", "remark-malformed", { detail: "remark is one object: {id, about, why}." });
+      if (!McpServer.hasText(args)) {
+        return this.refuse("remember", "remark-malformed", { detail: "remark is one object: {id, about, why}." });
+      }
+      notes.drop("remark", "remark-malformed", remarkArg, "remark is one object: {id, about, why}; nothing was re-marked, and the memory you sent was kept.");
+      const rest = { ...args };
+      delete rest["remark"];
+      return this.rememberCore(rest, notes);
     }
-    const hasText = typeof args["text"] === "string" && args["text"].trim().length > 0;
+    const hasText = McpServer.hasText(args);
     if (!hasText && args["settle"] === undefined && args["feelingsNow"] === undefined) {
       const out = this.remarkOutcome(remarkArg as Record<string, unknown>);
       return this.result({ stored: false, reason: "remark-only", remark: out }, out["ok"] !== true);
     }
-    const done = await this.rememberCore(args);
+    const done = await this.rememberCore(args, notes);
     const body = (done as { structuredContent?: Record<string, unknown> }).structuredContent;
     if (body === undefined) return done;
     const out = this.remarkOutcome(remarkArg as Record<string, unknown>);
@@ -1865,25 +1968,34 @@ export class McpServer {
   }
 
   /** `remember` without its `remark`: the note, the settle, the feelings now. */
-  private async rememberCore(args: Record<string, unknown>): Promise<ToolResult> {
+  private async rememberCore(args: Record<string, unknown>, notes: WriteNotes = new WriteNotes()): Promise<ToolResult> {
     if (this.observer) return this.standDown("remember");
     const text = args["text"];
-    // SETTLE (2026-09-29, contradictions): two memories that already exist,
-    // settled without writing a new one. With `text` too, both happen.
-    const settleArg = args["settle"];
-    if (settleArg !== undefined && (settleArg === null || typeof settleArg !== "object" || Array.isArray(settleArg))) {
-      return this.refuse("remember", "settle-malformed", {
-        detail: "settle is an object: {pair} or {holds, over}, with how (changed, corrected or open) and a short why.",
-      });
-    }
     const hasText = typeof text === "string" && text.trim().length > 0;
+    // SETTLE (2026-09-29, contradictions): two memories that already exist,
+    // settled without writing a new one. With `text` too, both happen — and a
+    // malformed one beside text is dropped and said, the text kept (2026-11-13).
+    let settleArg = args["settle"];
+    if (settleArg !== undefined && (settleArg === null || typeof settleArg !== "object" || Array.isArray(settleArg))) {
+      if (!hasText) {
+        return this.refuse("remember", "settle-malformed", {
+          detail: "settle is an object: {pair} or {holds, over}, with how (changed, corrected or open) and a short why.",
+        });
+      }
+      notes.drop("settle", "settle-malformed", settleArg, "settle is an object: {pair} or {holds, over}, with how and a short why; nothing was settled.");
+      settleArg = undefined;
+    }
     // FEELINGS NOW (2026-10-02, lane B): how a memory this session was shown
     // feels now, recorded beside the first. With `text` too, both happen.
-    const nowArg = args["feelingsNow"];
+    let nowArg = args["feelingsNow"];
     if (nowArg !== undefined && !Array.isArray(nowArg)) {
-      return this.refuse("remember", "feelings-now-malformed", {
-        detail: "feelingsNow is a list: one object each, {id, emotion, core?, strength?, carried_by?, whose?}.",
-      });
+      if (!hasText) {
+        return this.refuse("remember", "feelings-now-malformed", {
+          detail: "feelingsNow is a list: one object each, {id, emotion, core?, strength?, carried_by?, whose?}.",
+        });
+      }
+      notes.drop("feelingsNow", "feelings-now-malformed", nowArg, 'feelingsNow is a list, one per memory: "<id>: word — what changed".');
+      nowArg = undefined;
     }
     if (!hasText && settleArg === undefined && nowArg !== undefined) return this.feelingsNowOnly(nowArg as unknown[]);
     if (!hasText && settleArg !== undefined) {
@@ -1891,23 +2003,23 @@ export class McpServer {
       return nowArg === undefined ? settled : this.withFeelingsNow(settled, nowArg as unknown[]);
     }
     if (typeof text !== "string" || text.trim().length === 0) {
-      return this.refuse("remember", "text-required", {});
-    }
-    const salience = args["salience"];
-    if (salience !== undefined && (typeof salience !== "number" || !Number.isFinite(salience))) {
-      return this.refuse("remember", "salience-not-a-number", {});
-    }
-    const dims = readDimensions(args);
-    if (dims === null) {
-      return this.refuse("remember", "dimension-out-of-range", {
-        detail: "relevance, emotional and predictive are each a number from 0 to 1.",
+      // What the field's text said until trim PR 2 ("Required unless …"), said where it is needed.
+      return this.refuse("remember", "text-required", {
+        detail: `Send \`text\`: what to remember, in your own words. Without text, send one of \`settle\`, \`feelingsNow\`, \`remark\`${this.host === CLAUDE_AI_HOST ? " or `core`" : ", `core` or `remove`"} alone. To close one that is done: \`updates\` with its id, \`unresolved: false\` or \`eventDate: null\`, and a line in \`text\` saying it is done.`,
       });
     }
-    // THE REMINDER DATE AND HOW IT COMES BACK (2026-09-26) — checked before
-    // anything is captured, so an unreadable one is a refusal that says which
-    // shapes ARE readable rather than a note that lands without its date.
-    const datedRead = readReminder(args);
-    if ("refused" in datedRead) return this.refuse("remember", datedRead.refused, { detail: datedRead.detail });
+    // The cleaning already read these (`server-args.ts#normalizeMemoryFields`); what is still
+    // unusable here is dropped and said, never a refusal (2026-11-13).
+    let salience = args["salience"] === null ? undefined : args["salience"];
+    if (salience !== undefined && (typeof salience !== "number" || !Number.isFinite(salience) || salience < 0 || salience > 1)) {
+      notes.drop("salience", "not-a-number", salience);
+      salience = undefined;
+    }
+    const dims = readDimensions(args) ?? dropDimensions(args, notes);
+    // THE REMINDER DATE AND HOW IT COMES BACK (2026-09-26) — read before
+    // anything is captured. One this cannot read is dropped and said beside
+    // the memory that landed (2026-11-13: it refused the memory).
+    const datedRead = readReminderLoose(args, notes);
     // v12: when it happened, who said it, what kind — never a refusal: what
     // cannot be read is dropped and said beside the memory that landed. Read
     // here, beside the date, since a done with a passed date keeps it as
@@ -1924,7 +2036,9 @@ export class McpServer {
     const ownSpanHash = captured.spans[0]?.hash ?? captured.heldLine ?? null;
 
     const draft: Record<string, unknown> = { content: text };
-    if (typeof args["kind"] === "string") draft["kind"] = args["kind"];
+    // Only what intake takes reaches it (2026-11-13): its refusal is the memory's loss.
+    if (isKind(args["kind"])) draft["kind"] = args["kind"];
+    else if (args["kind"] !== undefined && args["kind"] !== null) notes.drop("kind", "kind-unknown", args["kind"]);
     if (typeof args["title"] === "string") draft["title"] = args["title"];
     // `updates` travels as a FIELD, exactly as it does on a `session_end` entry
     // (added 2026-09-04: the Stop ask told the model to write `updates: <id>`
@@ -1933,9 +2047,10 @@ export class McpServer {
     // validates it, `mint.ts` writes the RESOLVED id — and one that resolves to
     // nothing lands unlinked rather than refusing the note.
     if (typeof args["updates"] === "string") draft["updates"] = args["updates"];
-    // HOW it settles the memory it updates (2026-09-29). Validated by intake:
-    // an unknown kind is refused `HOW_UNKNOWN`, and one without `updates` is dropped.
-    if (args["how"] !== undefined) draft["how"] = args["how"];
+    // HOW it settles the memory it updates (2026-09-29). Intake drops one
+    // without `updates`; an unknown one is dropped and said here (2026-11-13).
+    if (isHow(args["how"]) || args["how"] === null) draft["how"] = args["how"];
+    else if (args["how"] !== undefined) notes.drop("how", "how-unknown", args["how"]);
     if (salience !== undefined) draft["claimed"] = salience;
     if (Object.keys(dims).length > 0) draft["salience"] = dims;
     // AN OPEN THREAD, or the closing of one (2026-10-01, lane 8): a boolean
@@ -1946,16 +2061,13 @@ export class McpServer {
     Object.assign(draft, dated.fields);
 
     const model = this.sessionModel(session);
-    const feelings = readFeelings(args["feelings"]);
-    if ("refused" in feelings) {
-      return this.refuse("remember", "feelings-malformed", { detail: feelings.refused });
-    }
-    const about = readAbout(args["about"]);
-    if ("refused" in about) return this.refuse("remember", "about-malformed", { detail: about.refused });
-    const traits = readTraits(args["traits"]);
-    if ("refused" in traits) return this.refuse("remember", "traits-malformed", { detail: traits.refused });
+    const feelings = readFeelingsLoose(args["feelings"], notes);
+    const about = readAboutLoose(args["about"], notes);
+    const traits = readTraitsLoose(args["traits"], notes);
     // v14, lane B: its tags, loose first the same way.
     const tags = readTags(args);
+    // A READER HOST'S WRITE (CX2): its host, and `me` kept as its own note.
+    const reader = this.readerDeposit(about.mark, draft["kind"], model, feelings.inputs, facts.sent);
     let deposit: DepositResult;
     try {
       deposit = await this.counterpart.submitJot(draft, {
@@ -1966,11 +2078,14 @@ export class McpServer {
         // The day this server reads, for a done that closes one occurrence (2026-10-20).
         at: this.today(),
         ownSpanHash,
-        facts: facts.sent,
+        facts: reader.facts,
+        ...(reader.readerMeta === undefined ? {} : { readerMeta: reader.readerMeta }),
         ...(tags.sent === undefined ? {} : { tags: tags.sent }),
         // What it is about sets an unclaimed memory's default floor (2026-10-10).
-        about: about.mark,
+        about: reader.about,
         ...(model === undefined ? {} : { model }),
+        ...(reader.host === undefined ? {} : { host: reader.host }),
+        ...(reader.readerSelf === undefined ? {} : { readerSelf: reader.readerSelf }),
       });
     } catch (err) {
       // SAID AS A TOOL'S ANSWER (2026-11-01), as `session_end` says one entry's,
@@ -1987,12 +2102,18 @@ export class McpServer {
     // so a retry does not run into `already-settled`.
     const settle = settleArg === undefined ? null : this.settleOutcome(settleArg as Record<string, unknown>);
     return this.depositResult("remember", deposit, {
-      ...this.recordFeelings(deposit, feelings.inputs, model),
-      ...this.recordAbout(deposit, about.mark),
+      ...this.recordFeelings(deposit, reader.feelings, model),
+      ...this.readerOwnNote(reader),
+      ...this.readerHeldNote(deposit),
+      ...(this.readerSelfAbout(deposit) ?? this.recordAbout(deposit, reader.about)),
       // A BELIEF IN THE MOMENT (lane C3), after the feelings: a vivid one is read off them.
-      ...this.recordBelief(deposit, args["belief"]),
-      ...this.recordTraits(deposit, traits.inputs, model),
-      ...this.recordStory(deposit, args["story"]),
+      // From a reader host, none: a belief is about me or us, and both are the
+      // counterpart's (CX2; `us` too since option B, 2026-11-10).
+      ...(args["belief"] !== undefined && this.readerHost()
+        ? this.readerKeeps(deposit, "belief")
+        : this.recordBelief(deposit, args["belief"])),
+      ...(traits.inputs.length > 0 && this.readerHost() ? this.readerKeeps(deposit, "traits") : this.recordTraits(deposit, traits.inputs, model)),
+      ...(args["story"] === true && this.readerHost() ? this.readerKeeps(deposit, "story") : this.recordStory(deposit, args["story"])),
       ...reminderEcho(deposit, dated, this.today()),
       ...titleEcho(deposit, TITLE_ASKED_NOTE),
       ...undatedReminderWarning(deposit, dated, args["title"], text),
@@ -2075,7 +2196,13 @@ export class McpServer {
       const deniedNow = new Set(this.counterpart.store.deniedIds());
       const shown = new Set([...seen].filter((x) => !deniedNow.has(x)));
       const model = this.sessionModel(session);
-      const items = list.map((x) => (x !== null && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : {}));
+      const all = list.map((x) => (x !== null && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : {}));
+      // A READER HOST FEELS NOTHING AS "SELF" (CX2 fix round): in this store
+      // that is the counterpart. Only the owner's feelings are recorded from it.
+      const items = this.readerHost() ? all.filter((f) => f["whose"] === "owner") : all;
+      if (items.length < all.length && items.length === 0) {
+        return { recorded: 0, reason: "reader-host", detail: 'From this host only the owner\'s feelings are recorded now (whose: "owner"); yours belong on a memory you write.' };
+      }
       const done = this.counterpart.reflections.feelAgain({
         session,
         shown,
@@ -2128,6 +2255,17 @@ export class McpServer {
       // A memory deleted in chat (held) or removed is gone to remark (fix round R7).
       if (!shown.has(id) || this.denied(id)) {
         return { ok: false, reason: "not-shown-or-gone", detail: `${id} was not shown in this session: recall it by id first, then re-mark it.` };
+      }
+      // A READER HOST NEVER MARKS A MEMORY ABOUT ME OR US (CX2; `us` since
+      // option B, 2026-11-10): both are the counterpart's.
+      // Nor away from them (review of a7c9bd74): a memory that IS the
+      // counterpart's identity — marked me or us, core, a belief — keeps its mark.
+      if (this.readerHost() && isCounterpartIdentityRow(this.counterpart.store.row(id))) {
+        return { ok: false, reason: "reader-host", detail: `${id} is the counterpart's own (about me or us, or core), and you are reading it from ${this.host === CODEX_HOST ? CODEX_HOST_NAME : this.host}; its mark is not yours to change. Nothing was marked.` };
+      }
+      if (this.readerHost() && (arg["about"] === "me" || arg["about"] === "us")) {
+        const mark = arg["about"];
+        return { ok: false, reason: "reader-host", detail: `In this memory "${mark}" is ${mark === "me" ? "the counterpart" : "the owner and the counterpart"}, and you are reading it from ${this.host === CODEX_HOST ? CODEX_HOST_NAME : this.host}; a mark about ${mark} is not yours to set. Nothing was marked.` };
       }
       const out = this.counterpart.markAbout({
         id,
@@ -2265,6 +2403,10 @@ export class McpServer {
     try {
       if (id.length === 0) return { ok: false, reason: "core-malformed", detail: 'core needs the memory\'s id: {id, decision, why}.' };
       if (decision !== "keep" && decision !== "retire") return { ok: false, reason: "core-malformed", detail: 'decision is "keep" or "retire".' };
+      // THE CORE IS THE COUNTERPART'S (option B, 2026-11-10): a reader host neither keeps nor retires it.
+      if (this.readerHost()) {
+        return { ok: false, reason: "reader-host", detail: `The core is the counterpart's own, and you are reading it from ${this.host === CODEX_HOST ? CODEX_HOST_NAME : this.host}: a keep or a retire is not yours to make. Nothing was changed.` };
+      }
       const row = this.counterpart.store.row(id);
       if (row === undefined) return { ok: false, reason: "unknown-id", detail: `No memory ${id} in this store.` };
       // Deleted in chat (held) or removed: gone, not "not in the core" (fix round R7).
@@ -2315,6 +2457,8 @@ export class McpServer {
         why: typeof arg["why"] === "string" ? arg["why"] : null,
         actor: "session",
         actorId: this.session ?? null,
+        // From a reader host the core refuses any settle touching the counterpart's identity (option B).
+        ...(this.readerHost() ? { readerHost: true } : {}),
       });
       return { ...out };
     } catch (err) {
@@ -2996,7 +3140,7 @@ export class McpServer {
     const closed = this.nightClosed();
     const list = this.counterpart.comingUp({ scope: this.scope, ...(on === undefined ? {} : { exportsFrom: on }) });
     // A folder by its name; by its path only when another the door names, or this one, has the same name (FS1).
-    const among = [this.scope, ...[...list.today, ...list.overdue, ...list.later, ...list.otherFolders].flatMap((c) => (c.folder === null ? [] : [c.folder]))];
+    const among = [this.scope, ...[...list.today, ...list.overdue, ...list.passed, ...list.later, ...list.otherFolders].flatMap((c) => (c.folder === null ? [] : [c.folder]))];
     const shown = (cs: readonly Cue[]): Record<string, unknown>[] =>
       cs
         .filter((c) => !closed.has(c.id))
@@ -3011,9 +3155,10 @@ export class McpServer {
         }));
     const today = shown(list.today);
     const overdue = shown(list.overdue);
+    const passed = shown(list.passed);
     const later = shown(list.later);
     const otherFolders = shown(list.otherFolders);
-    const total = today.length + overdue.length + later.length + otherFolders.length;
+    const total = today.length + overdue.length + passed.length + later.length + otherFolders.length;
     this.emit("mcp.recall.comingup", undefined, { total });
     return this.result(
       {
@@ -3023,12 +3168,13 @@ export class McpServer {
         total,
         today,
         overdue,
+        passed,
         later,
         otherFolders,
         note:
           total === 0
             ? "Nothing dated is coming up here."
-            : "What's due: today, then overdue (newest first), then later (soonest first), this folder's and what's about you or the owner; then other folders'. Recall an id to read it whole.",
+            : "What's due: today, then overdue (what's owed, newest first), then passed (dated facts whose day went by, nobody owing them; newest first), then later (soonest first), this folder's and what's about you or the owner; then other folders'. Recall an id to read it whole.",
       },
       false,
     );
@@ -3169,6 +3315,7 @@ export class McpServer {
                 ...(c.due === undefined ? {} : { due: c.due }),
                 ...(c.every === undefined ? {} : { every: c.every }),
                 ...(c.overdue === true ? { overdue: true } : {}),
+                ...(c.passed === true ? { passed: true } : {}),
               })),
             }),
         note:
@@ -3181,7 +3328,7 @@ export class McpServer {
             : ` ${maybeShown === 1 ? "One is" : `${String(maybeShown)} are`} marked mayBeDone: the night thought it may be done but wasn't sure enough to close it, and the memory in brackets is why. If it is done, close it (a write that updates it with unresolved: false); nobody is asked. A question to the owner (status asked) closes only on the owner's answer, never on this mark.`) +
           (comingUp.length === 0 || at !== 1
             ? ""
-            : ` comingUp: what the wake's "Coming up" lists or counts, the overdue first (overdue: true; the longest past its date first), then by date.`),
+            : ` comingUp: what the wake's "Coming up" lists or counts, the overdue first (overdue: true, what someone owes; the longest past its date first), then what passed (passed: true, a dated fact nobody owes), then by date.`),
       },
       false,
     );
@@ -3781,16 +3928,25 @@ export class McpServer {
     const lc = this.lifecycle();
     const store = this.counterpart.store;
     const now = this.nowFn();
+    // WHO READS THIS WAKE (the putty's review, 2026-11-13): the host's word
+    // (`CLAUDE_CODE_SESSION_ATTENDED`) when it gives one; with none, a chat a
+    // person opened, since this tool is only a chat host's. Not attended, the
+    // wake follows "Still open"'s schedule but takes no step of it.
+    const said = (this.env["CLAUDE_CODE_SESSION_ATTENDED"] ?? "").trim().toLowerCase();
+    const nobody = ["0", "false"].includes(said);
     const input: SessionInput = {
       sessionId: randomUUID(),
       scope: this.scope,
       at: localDate(now, store.zone()),
       ...(night ? { nightRun: true } : {}),
+      ...(nobody ? { attended: false } : {}),
     };
     lc.noteSession("start", input);
     // The first meeting's marker rides in the wake's head tag (2026-10-20,
     // ONE TAG), as a Claude Code session start carries it.
-    const woke = lc.composeWake(input, this.lifecycleOpts.config?.injectionBudgetBytes, () => [lc.onboardingMarker(input)]);
+    // A host that runs its own nights (`nights: "host"`) has no use for handoffs:
+    // its wake says nothing of one, nor of another open session (journal finding 18).
+    const woke = lc.composeWake(this.nights === "host" ? { ...input, withoutHandoffs: true } : input, this.lifecycleOpts.config?.injectionBudgetBytes, () => [lc.onboardingMarker(input)]);
     // A wake tool call can be a routine's or a hosted run's with nobody there: an
     // unsaid folder's reminder crosses (SO1 step 3) only when the host says a person
     // is (`CLAUDE_CODE_SESSION_ATTENDED`, what the session start's `interactive` reads).
@@ -3805,7 +3961,8 @@ export class McpServer {
     // ask — in a night's own wake (`night`).
     const claudeAi = this.host === CLAUDE_AI_HOST;
     const dream = claudeAi || night ? null : this.wakeDreamLine(input);
-    const nightLine = claudeAi && !night ? this.claudeAiNight(input) : null;
+    // A host that runs nights itself (`nights: "host"`, JS1): no line, no claim.
+    const nightLine = claudeAi && !night && this.nights === "first-chat" ? this.claudeAiNight(input) : null;
     const share = night ? null : this.wakeShareLine(input);
     // A CHAT'S DELETES STILL HELD (HD1): counted, never titled — titles would
     // show again what was asked gone. Not in a night's own wake.
@@ -4108,7 +4265,8 @@ export class McpServer {
       const store = this.counterpart.store;
       const lines = list
         .filter((n) => store.isHeld(n.id))
-        .map((n) => `held for removal: "${n.title}" · undo within 24h: remember with remove: {id: "${n.id}", undo: true}`);
+        // claude.ai's delete is its own tool (DIR1, `tools.ts#CLAUDE_AI_DELETE`), so its undo is too.
+        .map((n) => `held for removal: "${n.title}" · undo within 24h: ${this.host === CLAUDE_AI_HOST ? "delete_memory with" : "remember with remove:"} {id: "${n.id}", undo: true}`);
       if (lines.length === 0) return res;
       // Beside what the recall said, in both copies: a host that reads the
       // structured result and one that reads only the text each see it.
@@ -4149,7 +4307,7 @@ export class McpServer {
       note:
         items.length === 0
           ? "Nothing deleted in chat is waiting to be erased."
-          : "Each is hidden, and erased once its time passes. remember with remove: {id, undo: true} brings one back before then.",
+          : `Each is hidden, and erased once its time passes. ${this.host === CLAUDE_AI_HOST ? "delete_memory with" : "remember with remove:"} {id, undo: true} brings one back before then.`,
     }, false);
   }
 
@@ -4330,7 +4488,7 @@ export class McpServer {
     cover?: false | { readonly session: string },
     scope?: string,
     writeUp?: { readonly session: string; readonly happenedOn: string | null },
-  ): Promise<{ outcomes: Record<string, unknown>[]; deposited: number; duplicates: number; entries: Record<string, unknown>[] }> {
+  ): Promise<{ outcomes: Record<string, unknown>[]; deposited: number; duplicates: number; entries: Record<string, unknown>[]; notes: WriteNotes[] }> {
     return sessionEndPart.depositEntries(this, raw, session, cover, scope, writeUp);
   }
 
@@ -4679,6 +4837,142 @@ export class McpServer {
     return (this.env[NIGHT_CHILD_ENV] ?? "").trim().length > 0 || (this.env[NIGHT_RUN_ENV] ?? "").trim().length > 0;
   }
 
+  // ── a reader host (CX2, 2026-11-09: Codex) ─────────────────────────────────
+
+  /** Does this server serve a host whose model is not the counterpart (`hosts.ts#isReaderHost`)? */
+  private readerHost(): boolean {
+    return isReaderHost(this.host);
+  }
+
+  /**
+   * WHAT A READER HOST MAY NOT DO (CX2; Mike, 2026-11-09): write the self page
+   * (a read still answers), run the night's tools (`dream`, `reflect` — Codex
+   * runs no night, and the reflection rewrites the page), or hold the first
+   * meeting (the counterpart getting to know its person). Null for anything else.
+   */
+  private readerHostRefusal(name: string, args: Record<string, unknown>): ToolResult | null {
+    if (!this.readerHost()) return null;
+    const host = this.host === CODEX_HOST ? CODEX_HOST_NAME : this.host;
+    if (name === "self_page" && (args["body"] !== undefined || args["short"] !== undefined || args["summary"] !== undefined)) {
+      return this.refuse(name, "reader-host", {
+        detail: `The self page is the counterpart's own, and this is ${host}: you read this memory without being the counterpart, so its page is shown for history and is not yours to write. Nothing was written. Read it with no body; write what you learned as a memory with remember.`,
+      });
+    }
+    if (name === "dream" || name === "reflect" || name === "meet") {
+      return this.refuse(name, "reader-host", {
+        detail: `${name} is the counterpart's own and runs in Claude, not in ${host}. Nothing was done.`,
+      });
+    }
+    return null;
+  }
+
+  /**
+   * THE DEPOSIT FIELDS A READER HOST'S WRITE CARRIES (CX2): its host, always,
+   * and — for a memory `about: me` or `kind: self` — the reader's note about
+   * itself, with no `me` mark (`core/reader-note.ts`). Nothing for the
+   * counterpart's own hosts.
+   */
+  private readerDeposit(
+    about: AboutMark | null,
+    kind: unknown,
+    model: string | undefined,
+    feelings: readonly FeelingInput[] = [],
+    facts: SentFacts = {},
+  ): {
+    host?: string;
+    readerSelf?: ReaderSelf;
+    about: AboutMark | null;
+    /** The feelings the counterpart's table takes: all of them, or a reader's `whose: owner` and others. */
+    feelings: readonly FeelingInput[];
+    /** The facts the row takes: a reader's `saidBy: self` sent as none. */
+    facts: SentFacts;
+    readerMeta?: Record<string, unknown>;
+  } {
+    if (!this.readerHost()) return { about, feelings, facts };
+    // A READER'S OWN FEELINGS AND WORDS (CX2 fix round, `reader-note.ts`): in
+    // this store `whose: self` and `said_by = self` are the counterpart, so
+    // the model's ride the memory's meta, labelled, and never the table or column.
+    const own = feelings.filter((f) => f.whose === "self");
+    const said = facts.saidBy === "self";
+    const label = { host: this.host, model: model ?? null };
+    // ITS `us` (option B, Mike 2026-11-10): the owner and THIS model, so the
+    // same way — labelled in the meta, never the counterpart's `us` mark.
+    const self = writesReaderSelf(about, typeof kind === "string" ? kind : null);
+    const us = !self && writesReaderUs(about);
+    const readerMeta: Record<string, unknown> = {
+      ...(own.length === 0 ? {} : { [READER_FEELINGS_META_KEY]: { ...label, feelings: own.map((f) => ({ ...f })) } }),
+      ...(said ? { [READER_SAID_BY_META_KEY]: { ...label, saidBy: "self" } } : {}),
+      ...(us ? { [READER_US_META_KEY]: { ...label } } : {}),
+    };
+    const rest = {
+      feelings: feelings.filter((f) => f.whose !== "self"),
+      facts: said ? { ...facts, saidBy: null } : facts,
+      ...(Object.keys(readerMeta).length === 0 ? {} : { readerMeta }),
+    };
+    if (self) return { host: this.host, readerSelf: label, about: null, ...rest };
+    if (us) return { host: this.host, about: null, ...rest };
+    return { host: this.host, about, ...rest };
+  }
+
+  /** What a reader's own feelings and said-by became, in a result (CX2 fix round). */
+  private readerOwnNote(reader: { readerMeta?: Record<string, unknown> }): Record<string, unknown> {
+    const meta = reader.readerMeta;
+    if (meta === undefined) return {};
+    const host = this.host === CODEX_HOST ? CODEX_HOST_NAME : this.host;
+    return {
+      readerOwn: {
+        note: `Your own ${meta[READER_FEELINGS_META_KEY] !== undefined ? "feelings (whose: self)" : ""}${meta[READER_FEELINGS_META_KEY] !== undefined && meta[READER_SAID_BY_META_KEY] !== undefined ? " and " : ""}${meta[READER_SAID_BY_META_KEY] !== undefined ? "saidBy: self" : ""} were kept on the memory, labelled as yours in ${host}: in this memory "self" is the counterpart.`,
+      },
+    };
+  }
+
+  /** A reader host's `updates` at the counterpart's identity, not taken (option B, 2026-11-10): what the result says. */
+  private readerHeldNote(deposit: DepositResult): Record<string, unknown> {
+    const h = deposit.readerHeld;
+    if (h === undefined) return {};
+    const host = this.host === CODEX_HOST ? CODEX_HOST_NAME : this.host;
+    const what = h.about === "me" ? "about me" : h.about === "us" ? "about us" : h.why === "belief" ? "a belief" : "core to who I am";
+    return {
+      updatesNotTaken: {
+        over: h.over,
+        reason: "counterpart-identity",
+        note: `Not a revision of ${h.over}: it is the counterpart's own (${what}), and a memory written from ${host} never changes, settles or fades it. Yours was kept as a new memory of its own, linked to nothing.`,
+      },
+    };
+  }
+
+  /** What a reader host's note about itself (or itself and the owner) says in a result: where it went, and what it is not. */
+  private readerSelfAbout(deposit: DepositResult): Record<string, unknown> | null {
+    const us = deposit.readerSelf === undefined ? deposit.readerUs : undefined;
+    if (us !== undefined) {
+      const label = readerLabel(us, us.host === CODEX_HOST ? CODEX_HOST_NAME : us.host);
+      return {
+        about: {
+          stored: false,
+          reason: "reader-us-note",
+          note: `Kept as your own note about you and the owner (${label}), recallable and labelled so — not about us: in this memory "us" is the owner and the counterpart.`,
+        },
+      };
+    }
+    const self = deposit.readerSelf;
+    if (self === undefined) return null;
+    const label = readerLabel(self, self.host === CODEX_HOST ? CODEX_HOST_NAME : self.host);
+    return {
+      about: {
+        stored: false,
+        reason: "reader-self-note",
+        note: `Kept as your own note about yourself (${label}), recallable and labelled so — not about me: in this memory "me" is the counterpart, and its self is not yours to write.`,
+      },
+    };
+  }
+
+  /** A reader host's write keeps no traits, story or `me` belief: those are the counterpart's (CX2). */
+  private readerKeeps(deposit: DepositResult, part: "traits" | "story" | "belief"): Record<string, unknown> {
+    void deposit;
+    const host = this.host === CODEX_HOST ? CODEX_HOST_NAME : this.host;
+    return { [part]: { stored: false, reason: "reader-host", note: `Not kept: ${part === "belief" ? "a belief about me or us" : part === "story" ? "a story for the self page" : "a trait"} is the counterpart's own, and this memory was written from ${host}. The memory itself was kept.` } };
+  }
+
   /** `remember`'s `belief` (lane C3, 2026-10-21): born beside the memory, or said why not. */
   private recordBelief(deposit: DepositResult, arg: unknown): Record<string, unknown> {
     if (arg === undefined) return {};
@@ -4773,6 +5067,87 @@ export class McpServer {
       },
       true,
     );
+  }
+
+  /** What the write tools' cleaning reads against: today in the store's zone, and the embedder when there is one. */
+  private normalizeContext(): NormalizeContext {
+    const embedder = this.embedder;
+    return { today: this.today(), zone: this.counterpart.store.zone(), placeByMeaning: embedder === null ? null : meaningPlacer(embedder) };
+  }
+
+  /**
+   * A `remember` answer with what the cleaning dropped and read as something
+   * else (`dropped`, `readAs`), whatever the answer was — and the three
+   * fields' own drops (`facts.dropped`) beside them, so one list names
+   * everything the write left out.
+   */
+  private withWriteNotes(result: ToolResult, notes: WriteNotes): ToolResult {
+    const body = result.structuredContent;
+    const facts = body["facts"];
+    const factDrops =
+      facts !== null && typeof facts === "object" && Array.isArray((facts as Record<string, unknown>)["dropped"])
+        ? factsDropped({ dropped: (facts as { dropped: { field: string; note: string }[] }).dropped })
+        : [];
+    const extra = notes.payload(factDrops);
+    if (Object.keys(extra).length === 0) return result;
+    return this.result({ ...body, ...extra }, result.isError === true);
+  }
+
+  /**
+   * THE DURABLE ROW FOR A WRITE THAT DID NOT LAND WHOLE (`MCP_WRITE_EVENT`,
+   * 2026-11-13): which entries were refused (reason codes), which fields
+   * were dropped (field and code, list indexes folded, read off each answer's
+   * `dropped`), how many values were read as something else, and the feeling
+   * words nothing placed (one plain word each, else "(phrase)"). Codes,
+   * counts and those words only — never a memory's text. Written only when
+   * something was refused or dropped: values only read as something else
+   * (`readAs`) leave no row. A telemetry write: a busy store loses the row, never
+   * the answer.
+   */
+  private noteWrite(tool: "remember" | "session_end", result: ToolResult, notes: readonly WriteNotes[], outcomes?: readonly Record<string, unknown>[]): void {
+    const body = result.structuredContent;
+    const refused: Record<string, number> = {};
+    const count = (bag: Record<string, number>, key: string): void => {
+      bag[key] = (bag[key] ?? 0) + 1;
+    };
+    const entries = outcomes ?? [body];
+    let stored = 0;
+    for (const o of entries) {
+      if (o["stored"] === true) stored += 1;
+      // A side operation alone ("remove-only", "core-only", …) wrote no memory and was asked to write none.
+      else if (o["stoodDown"] !== true && typeof o["reason"] === "string" && !o["reason"].endsWith("-only")) count(refused, typeof o["malformed"] === "string" ? `${o["reason"]}:${o["malformed"]}` : o["reason"]);
+    }
+    // WHAT WAS DROPPED is read off each answer's own `dropped` list (the
+    // cleaning's drops and the three fields' unreadable ones alike), so a
+    // remember row and a session_end row count the same things (review of #818).
+    const dropped: Record<string, number> = {};
+    for (const o of entries) {
+      const list = o["dropped"];
+      if (!Array.isArray(list)) continue;
+      for (const d of list as { field?: unknown; reason?: unknown }[]) {
+        if (typeof d.field === "string" && typeof d.reason === "string") count(dropped, `${d.field.replace(/\[\d+\]/gu, "[]")}:${d.reason}`);
+      }
+    }
+    let readAs = 0;
+    const unplaced: string[] = [];
+    for (const n of notes) {
+      readAs += n.readAs.length;
+      for (const w of n.unplaced) if (unplaced.length < 20) unplaced.push(w);
+    }
+    // Only a write that lost something — a refusal or a real drop. A value only
+    // read as something else is said in its answer and leaves no row.
+    if (Object.keys(refused).length === 0 && Object.keys(dropped).length === 0) return;
+    this.telemetry(() => {
+      this.counterpart.noteAdapterEvent(MCP_WRITE_EVENT, {
+        tool,
+        entries: entries.length,
+        stored,
+        refused,
+        dropped,
+        readAs,
+        unplaced,
+      });
+    });
   }
 
   private refuse(

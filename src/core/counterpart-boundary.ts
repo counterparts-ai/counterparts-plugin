@@ -1,4 +1,5 @@
 /** `Counterpart` at a boundary: the session's end, the contiguity pass, re-briefing and the wake's refresh, and the records the sleep cycle and the briefing file (bodies moved out of `counterpart.ts`, 2026-10-11; the class keeps a delegate for each). */
+import { laneHeld } from "./owner-waits.js";
 import { planContiguity, planAtWrite, pairKey } from "./associate/index.js";
 import type { PairDelta, FlushReport } from "./associate/index.js";
 import { selfRenderer } from "./briefing.js";
@@ -146,6 +147,8 @@ export async function sessionEnd(cp: Counterpart, input: SessionEndInput = {}): 
     // The ceiling this room was cut from, kept with what the bundle shows,
     // so a session start assembles under the same one (2026-10-10).
     ...(budgetBytes === null ? {} : { ceilingBytes: budgetBytes }),
+    // Still open on the raise schedule (the putty, 2026-11-13; `owner-waits.ts#laneHeld`).
+    laneHeld: (day: number) => laneHeld(cp.store, day),
     onEvent: (name, data) => cp["emit"](name, undefined, data),
   });
   // The PHYSICS date key, and the host's to supply — every live entry point
@@ -693,6 +696,8 @@ export function republish(
     handoffLendBytes: handoff.lend,
     handoffKeepBytes: handoff.keep,
     ceilingBytes: budgetBytes,
+    // Still open on the raise schedule (the putty, 2026-11-13; `owner-waits.ts#laneHeld`).
+    laneHeld: (day: number) => laneHeld(cp.store, day),
     onEvent: (name, data) => cp["emit"](name, undefined, data),
   });
   // Read before the render, as the boundary reads it (`self/behind.ts`).
@@ -802,6 +807,14 @@ export function recordSleepCycle(
     // table had nothing wrong" and "this row cannot tell you" are different
     // facts; a phase that did not run carries no field at all.
     ...(p.reconciled === undefined ? {} : { reconciled: p.reconciled }),
+    // THE VERSIONS PHASE'S TWO SWEEPS (#728's check, 2026-11-18): how many
+    // superseded versions went, and what recall's gate sweep did — `{ pruned,
+    // cutoffDay }` or `{ error }` (a code). Their `sleep.*` events reach no
+    // durable store, so this entry is the only record. Numbers and a code,
+    // never a row; absent on every other phase and on a versions phase that
+    // did not run under apply.
+    ...(p.versionsPruned === undefined ? {} : { versionsPruned: p.versionsPruned }),
+    ...(p.gate === undefined ? {} : { gate: p.gate }),
     // WHETHER THE PHASE RAN OUT OF ROAD. The report has carried this since the
     // budgets existed and nothing durable copied it, so the store could not
     // say that a phase had stopped at its cap — which is how a consolidate

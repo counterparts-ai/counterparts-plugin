@@ -10,7 +10,10 @@
  *    reads a page that is always at least a session old. What was said since
  *    (Dana's launch, d5s1; the surgery news, d2s1, read from the shop folder in
  *    d2s2) had no road into the next wake. Owner and us memories cross folders;
- *    work stays home (Elsewhere names it).
+ *    work stays home (Elsewhere names it). A person memory not marked work
+ *    crosses too, one line at most (B3, 2026-11-26: a letter written to us in
+ *    one folder, saved as its writer, marked world, never reached a wake in
+ *    another); and a line from another folder says which (B4).
  *
  * 2. WHAT ALREADY HAPPENED: a dated item a newer memory says is done (the shop
  *    that launched a day early) is no longer due, coming up or told as a plain
@@ -28,7 +31,7 @@ import { WAKE_SHAPE_LIMITS as SHAPE } from "./self/tunables.js";
 import { stemTerm } from "./store/stem.js";
 import type { MemoryRow, Store } from "./store/index.js";
 import { recurrenceOfRow } from "./store/shapes.js";
-import { addDays, isDay, localDate, stampDay, startOfLocalDay } from "./time.js";
+import { addDays, daySpan, isDay, localDate, stampDay, startOfLocalDay } from "./time.js";
 import { isTold } from "./told.js";
 
 /** One line of "Since the last night". */
@@ -39,6 +42,10 @@ export interface NewsItem {
   readonly at: number;
   /** What it was ranked by: the larger of its salience at birth and its strongest feeling. */
   readonly strength: number;
+  /** The folder it was written in, when that isn't this one (B4); null when it is. */
+  readonly folder: string | null;
+  /** In only as a person memory (B3): not marked owner or us. At most one is shown. */
+  readonly person: boolean;
 }
 
 /**
@@ -108,7 +115,8 @@ function nameOf(row: Pick<MemoryRow, "title" | "body">): string {
 
 /**
  * "SINCE THE LAST NIGHT" for a wake on `at` read in `here`: up to
- * `NEWS_SHOWN` live memories marked about the owner or us, written after
+ * `NEWS_SHOWN` live memories marked about the owner or us, or person memories
+ * not marked work (at most one of those, B3), written after
  * `newsSince`, at least `NEWS_FLOOR` strong, strongest first (newer first on a
  * tie). Each row by the fence's own rule (`memoryClosedTo`): this folder's and
  * its project's own; another's only when that folder is on (`exportsFrom`; a
@@ -156,12 +164,13 @@ export function sinceLastNight(
     if (strength < SHAPE.NEWS_FLOOR) continue;
     const title = nameOf(r).replace(/\s+/g, " ");
     if (title.length === 0) continue;
-    out.push({ id: r.id, title, at: r.created_at ?? 0, strength });
+    out.push({ id: r.id, title, at: r.created_at ?? 0, strength, folder: home ? null : folder, person: r.about !== "owner" && r.about !== "us" });
   }
   out.sort((a, b) => b.strength - a.strength || b.at - a.at || (a.id < b.id ? -1 : 1));
   const kept: NewsItem[] = [];
   for (const n of out) {
     if (kept.length >= SHAPE.NEWS_SHOWN) break;
+    if (n.person && kept.some((k) => k.person)) continue;
     const mine = stems(n.title);
     const echo = kept.some((k) => {
       const theirs = stems(k.title);
@@ -196,15 +205,21 @@ function headOf(title: string): string | null {
  * worse than a stale one, so the date fences it too: only an item whose day is
  * the wake's (`at`) or before can have happened, and only by a done row written,
  * and saying it happened, no earlier than `HAPPENED_EARLY_DAYS` before that day
- * (the shop launched one day early). An item with no single day never settles.
+ * (the shop launched one day early). A range by its last day (2026-11-16); an
+ * item with no day or range never settles.
  */
 export function happenedAlready(store: Store, id: string, at: string, opts: { readonly open?: (row: MemoryRow) => boolean } = {}): string | null {
   try {
     const item = store.row(id);
     if (item === undefined || item.created_at === null || item.created_at === undefined || recurrenceOfRow(item) !== null) return null;
-    const due = typeof item.event_date === "string" ? stampDay(item.event_date.trim()) : "";
-    if (!isDay(due) || !isDay(at) || due > at) return null;
-    const earliest = addDays(due, -SHAPE.HAPPENED_EARLY_DAYS);
+    // A RANGE (2026-11-16) can have happened only once its LAST day is the
+    // wake's or before (it used to be cut to its first day, so a done row on
+    // day one settled the rest of it); a done row from its first day on, less
+    // the early days, still counts then. A day, or a stamp's day, as before.
+    const raw = typeof item.event_date === "string" ? item.event_date.trim() : "";
+    const span = daySpan(raw) ?? (isDay(stampDay(raw)) ? { first: stampDay(raw), last: stampDay(raw) } : null);
+    if (span === null || !isDay(at) || span.last > at) return null;
+    const earliest = addDays(span.first, -SHAPE.HAPPENED_EARLY_DAYS);
     const zone = store.zone();
     const name = nameOf(item);
     const want = stems(name);

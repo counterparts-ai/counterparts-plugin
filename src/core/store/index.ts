@@ -64,6 +64,7 @@ import type { Db, Statement, WalFold } from "./db.js";
 import { foldWal, isLocked, wroteOn } from "./db.js";
 import { StoreError } from "./errors.js";
 import { isObserver } from "../observer.js";
+import { isReaderHostRow } from "../reader-note.js";
 import type { Stance } from "../observer.js";
 import {
   BIRTH_ROUTES,
@@ -302,6 +303,9 @@ export { STEMMER_VERSION, stemTerm } from "./stem.js";
 
 export * from "./errors.js";
 export * from "../observer.js";
+// A reader host's note about itself (CX2): re-exported so `sleep/`, which
+// imports only types, physics and the store, can keep it out of the core.
+export { isCounterpartIdentityRow, isReaderHostRow, isReaderSelfRow } from "../reader-note.js";
 export * from "./paths.js";
 export * from "./private.js";
 export * from "./prose.js";
@@ -2500,6 +2504,12 @@ export class Store {
     const out = this.mutate("setAbout", () => {
       const row = this.requireRow(id);
       if (row.type !== "memory" || rowTombstoned(row)) throw new StoreError("ABOUT_NOT_A_MEMORY", { id });
+      // A READER'S NOTE ABOUT ITSELF IS NEVER THE COUNTERPART'S IDENTITY (CX2,
+      // `core/reader-note.ts`): no `me` or `us` from the writer, a re-mark, the
+      // reflection or the dream. The owner's door may still mark it anything.
+      if ((mark === "me" || mark === "us") && opts.by !== "owner" && isReaderHostRow(row)) {
+        throw new StoreError("ABOUT_READER_SELF", { id, mark });
+      }
       const before = aboutMarkOf(row.about);
       this.ops.run("UPDATE memories SET about = ?, about_by = ? WHERE id = ?", mark, opts.by, id);
       const why = (opts.why ?? "").trim();
@@ -4773,6 +4783,11 @@ export class Store {
     return memoryReads.craftCandidates(this, limit, sinceDay);
   }
 
+  /** Every standing skill memory's id and words, earliest born first (`reads-memories.ts#standingSkills`). READ-ONLY. */
+  standingSkills(): { id: string; body: string }[] {
+    return memoryReads.standingSkills(this);
+  }
+
   /**
    * WHAT A SESSION WROTE IN ONE DIRECTORY AFTER A MOMENT THAT MAY BE A PLAN
    * (2026-10-09, the handoff's "since" line): live memories a session wrote
@@ -5075,8 +5090,8 @@ export class Store {
     return wave2.tagsOf(this, memoryId);
   }
 
-  /** The memories carrying a tag, live ones unless `archived`. */
-  memoriesTagged(tag: string, opts?: { archived?: boolean }): string[] {
+  /** The memories carrying a tag, live ones unless `archived`; the first `limit` in id order when given. */
+  memoriesTagged(tag: string, opts?: { archived?: boolean; limit?: number }): string[] {
     return wave2.memoriesTagged(this, tag, opts);
   }
 
@@ -5641,7 +5656,7 @@ export class Store {
     return memoryReads.memoriesWrittenHereSince(this, scope, since, until, limit);
   }
 
-  /** Live owner/us memories written in `(since, until]`, any folder, newest first (`reads-memories.ts#aboutUsWrittenSince`; WF1). */
+  /** Live owner/us memories, and person ones not marked work (B3), written in `(since, until]`, any folder, newest first (`reads-memories.ts#aboutUsWrittenSince`; WF1). */
   aboutUsWrittenSince(since: number, until: number, limit: number): MemoryRow[] {
     return memoryReads.aboutUsWrittenSince(this, since, until, limit);
   }

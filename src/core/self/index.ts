@@ -48,6 +48,7 @@ import type { AboutMark, ProseDoc, Store } from "../store/index.js";
 import { CHAPTER_SUMMARY_META, CLAIMED_DEFAULT_SPELLED, aboutMarkOf, hashText } from "../store/index.js";
 import type { ChapterSummaryKind } from "../store/index.js";
 import { chaptersOf } from "../handoff/last-here.js";
+import { owedOf } from "../prospective/index.js";
 import {
   SUMMARY_CHAPTER_META,
   automaticSummaryText,
@@ -193,6 +194,8 @@ import type {
   PaceOptions,
   Substance,
 } from "./episodes.js";
+import { chapterHosts } from "./episodes.js";
+import { HOST_META_KEY } from "../reader-note.js";
 import {
   backfillJournalCopies,
   noteJournalCopy,
@@ -204,7 +207,7 @@ import { SELF_TUNABLES, withTunables } from "./tunables.js";
 import { craftBornDay, craftSince, projectFolder, threadPlace } from "./work.js";
 import type { SelfTunables } from "./tunables.js";
 import { calendarDate } from "./calendar.js";
-import { isDay, yearOf } from "../time.js";
+import { daySpan, isDay, yearOf } from "../time.js";
 import { markWakeBehind } from "./behind.js";
 import { recordSetDowns, setDownsTouched } from "./set-down.js";
 import { PAGE_CORE_HEADING } from "./page.js";
@@ -374,12 +377,14 @@ export interface ComingUpItem {
   readonly id: string;
   /** Its title, else its first line, at most `STILL_OPEN_TITLE_CHARS`. */
   readonly title: string;
-  /** The date it is due, `YYYY-MM-DD` as `prospective/` stated it. */
+  /** The date it is due as `prospective/` stated it: `YYYY-MM-DD`, or a range `YYYY-MM-DD..YYYY-MM-DD` (2026-11-16). */
   readonly due?: string;
   /** How often it comes round, in words, when it repeats. */
   readonly every?: string;
-  /** Past its date (a one-off in its grace days). */
+  /** Past its date (a one-off in its grace days), and someone owes it (`prospective#owedOf`). */
   readonly overdue?: true;
+  /** Past its date and nobody owes it: a dated fact whose day went by (2026-11-18). Never `overdue`. */
+  readonly passed?: true;
 }
 
 /** The most characters of a title the `still open` handle gives. */
@@ -426,6 +431,14 @@ export interface AssembleRequest
    * as the turn-end composes for no reader.
    */
   readonly reader?: ThreadReader;
+  /**
+   * "STILL OPEN" ON THE RAISE SCHEDULE (the putty, 2026-11-13;
+   * `core/owner-waits.ts#laneHeld`): what holds an open thread out of the
+   * lane's lines today. "waiting" is counted with the lane's more, "parked"
+   * with its parked; a dated thread or a core memory being reconsidered keeps
+   * its own rule. Absent: every thread as before.
+   */
+  readonly laneHeld?: (id: string) => "waiting" | "parked" | null;
 }
 
 /** One reader's folders, for "Still open" (`AssembleRequest.reader`, `Self#stillOpen`). */
@@ -524,6 +537,12 @@ export interface HorizonItem {
 }
 
 export interface BoundaryRequest extends BriefingRequest {
+  /**
+   * "STILL OPEN" ON THE RAISE SCHEDULE for the published bundle (the putty,
+   * 2026-11-13), as `AssembleRequest.laneHeld`: the owner's wake only
+   * (ignored with `omit`). Absent: every thread as before.
+   */
+  readonly laneHeld?: (id: string) => "waiting" | "parked" | null;
   /**
    * THE CALENDAR DATE THE WAKE IS COMPOSED FOR (2026-10-16), `YYYY-MM-DD`:
    * the date the horizon was asked about (`core/briefing.ts#selfRenderer`,
@@ -1149,7 +1168,14 @@ export class Self {
     const all = scanActive(this.store, req.day);
     // `omit` (see the field): the owner's wake passes none and this is a no-op;
     // a composition bound for a model call outside this machine passes one.
-    const scanned = req.omit === undefined ? all : all.filter((s) => !req.omit?.(s));
+    const kept = req.omit === undefined ? all : all.filter((s) => !req.omit?.(s));
+    // ON THE RAISE SCHEDULE (the putty, 2026-11-13), as `assemble` reads it: an
+    // open thread waiting its next step, or parked, is no line of the bundle.
+    const heldOf = (s: Scanned): "waiting" | "parked" | null =>
+      req.laneHeld === undefined || req.omit !== undefined || !s.unresolved || s.band === "identity" || s.reconsidering === true || (s.doc.eventDate !== undefined && s.doc.eventDate.trim() !== "") ? null : req.laneHeld(s.id);
+    const held = new Map(kept.map((s) => [s.id, heldOf(s)] as const));
+    const settledNow = req.laneHeld === undefined ? new Set<string>() : settledOver(this.store);
+    const scanned = kept.filter((s) => held.get(s.id) === null || held.get(s.id) === undefined);
     // A PLAIN REMINDER DUE THE DAY THE WAKE IS READ LEADS THE LANE (2026-10-10),
     // the rest in the order supplied: the lane trims from its end, and its
     // head is what no lane below it may take (`briefing.ts#arrivingHead`).
@@ -1166,9 +1192,7 @@ export class Self {
     // Which open threads are still carried (2026-10-22, `openCarry`), and
     // how many are parked — counted on "Still open"'s tail (P2, 2026-10-28).
     const carry = openCarry(this.store, req.day, this.tunables.OPEN_CARRY_DAYS, this.tunables.OPEN_CARRY_GLIMPSE_TOUCH);
-    const lanes: Lanes = {
-      ...(req.omit === undefined && carry.notCarried.size > 0 ? { parked: carry.notCarried.size } : {}),
-      ...rankLanes(scanned, horizon, this.tunables, {
+    const ranked = rankLanes(scanned, horizon, this.tunables, {
         carry,
         settledOver: settledOver(this.store),
         // "Still open"'s unsettled ones rank after the rest (2026-10-18): one
@@ -1181,7 +1205,16 @@ export class Self {
         craftSince: craftSince(this.store),
         ...(coming.more.length === 0 || req.omit !== undefined ? {} : { horizonMore: coming.more }),
         ...(coming.later.length === 0 ? {} : { later: coming.later }),
-      }),
+      });
+    // What the carry already parks is counted there, not twice.
+    const restingIds = kept.filter((s) => held.get(s.id) === "waiting" && !settledNow.has(s.id) && !carry.notCarried.has(s.id)).map((s) => s.id);
+    const backedOff = kept.filter((s) => held.get(s.id) === "parked" && !settledNow.has(s.id) && !carry.notCarried.has(s.id)).length;
+    const parkedAll = (req.omit === undefined ? carry.notCarried.size : 0) + backedOff;
+    const lanes: Lanes = {
+      ...(parkedAll > 0 ? { parked: parkedAll } : {}),
+      ...ranked,
+      // Waiting its next step: counted with the lane's more; alone, its line says none is due today (as `assemble`).
+      ...(restingIds.length > 0 ? { resting: restingIds, overflow: { ...(ranked.overflow ?? { identity: [], craft: [], hints: [], threads: [], horizon: [] }), threads: [...(ranked.overflow?.threads ?? []), ...restingIds] } } : {}),
       ...(coming.later.length === 0 || req.omit !== undefined ? {} : { later: coming.later }),
       ...(coming.overdue.length === 0 || req.omit !== undefined ? {} : { overdue: coming.overdue }),
     };
@@ -1313,14 +1346,19 @@ export class Self {
         const whole = flatten((s.doc.title ?? "").trim() || first);
         const title = whole.length <= STILL_OPEN_TITLE_CHARS ? whole : `${whole.slice(0, STILL_OPEN_TITLE_CHARS - 1).trimEnd()}…`;
         const due = h.due?.trim() ?? "";
-        const overdue = h.today !== true && h.plainDue !== true && (h.past === true || (isDay(due) && due < today));
+        const late = h.today !== true && h.plainDue !== true && (h.past === true || (isDay(due) && due < today));
+        // Only what someone owes is overdue (`prospective#owedOf`, 2026-11-18), as the wake and the `coming up` door say it; the rest passed.
+        const overdue = late && owedOf({ status: this.store.row(h.id)?.status ?? null, meta: s.doc.meta }, h.every !== undefined);
+        const passed = late && !overdue;
         out.push({
           id: h.id,
           title,
           ...(due === "" ? {} : { due }),
           ...(h.every === undefined ? {} : { every: h.every }),
           ...(overdue ? { overdue: true as const } : {}),
-          sortKey: `${overdue ? "0" : "1"}${due === "" ? "9999-99-99" : due}${h.id}`,
+          ...(passed ? { passed: true as const } : {}),
+          // Overdue by the day it became overdue: a range by its last day (2026-11-16). Then what passed, the same way; then the rest.
+          sortKey: `${overdue ? "0" : passed ? "1" : "2"}${due === "" ? "9999-99-99" : late ? (daySpan(due)?.last ?? due) : due}${h.id}`,
         });
       } catch {
         /* an item that will not read is left out */
@@ -1427,10 +1465,19 @@ export class Self {
     // Still open, from the open memories — and the core memories being
     // reconsidered, which wait on a decision (2026-10-11).
     const { open: openRead, carry, flagged } = this.openScanned(day);
-    const open = openRead.map(note);
     const place = req.reader === undefined ? undefined : this.threadPlaceFor(req.reader);
+    // ON THE RAISE SCHEDULE (the putty, 2026-11-13): a thread raised and not yet
+    // due again is counted with the lane's more, one raised to the end with its
+    // parked; neither is a line. Another folder's work is neither, as below.
+    const heldOf = (s: Scanned): "waiting" | "parked" | null =>
+      req.laneHeld === undefined || s.reconsidering === true || (s.doc.eventDate !== undefined && s.doc.eventDate.trim() !== "") ? null : req.laneHeld(s.id);
+    const held = new Map(openRead.map((s) => [s.id, heldOf(s)] as const));
+    const counted = (s: Scanned): boolean => !settled.has(s.id) && (place === undefined || place(s) !== "out");
+    const resting = openRead.filter((s) => held.get(s.id) === "waiting" && counted(s)).map((s) => s.id);
+    const backedOff = openRead.filter((s) => held.get(s.id) === "parked" && counted(s)).length;
+    const open = openRead.filter((s) => held.get(s.id) === null).map(note);
     // How many are parked for this reader (P2, 2026-10-28): its tail says so.
-    const parked = carry.notCarried.size === 0 ? 0 : this.parkedOf(carry, day, place).length;
+    const parked = (carry.notCarried.size === 0 ? 0 : this.parkedOf(carry, day, place).length) + backedOff;
     const fresh = rankLanes(open, horizon, this.tunables, {
       carry,
       settledOver: settled,
@@ -1481,12 +1528,14 @@ export class Self {
         identity: [...shown.more.identity],
         craft: this.tunables.CRAFT_IN_WAKE ? [...shown.more.craft] : [],
         hints: [],
-        threads: fresh.overflow?.threads ?? [],
+        // Waiting its next step: counted with the lane's more; alone, its line says none is due today.
+        threads: [...(fresh.overflow?.threads ?? []), ...resting],
         horizon: fresh.overflow?.horizon ?? [],
       },
       ...(coming.later.length === 0 ? {} : { later: coming.later }),
       ...(coming.overdue.length === 0 ? {} : { overdue: coming.overdue }),
       ...(parked === 0 ? {} : { parked }),
+      ...(resting.length === 0 ? {} : { resting }),
     };
     return this.composeLanes(lanes, docs, sources, {
       day,
@@ -1658,7 +1707,8 @@ export class Self {
       if (h.due === undefined || h.due.trim() === "") continue;
       const every = h.every?.trim() ?? "";
       // Past its date, it says how long (WK1, 2026-10-30): the line's age.
-      const pastDays = req.at === undefined ? null : daysBetween(h.due.trim(), req.at);
+      // A range's age runs from its last day (2026-11-16).
+      const pastDays = req.at === undefined ? null : daysBetween(daySpan(h.due.trim())?.last ?? h.due.trim(), req.at);
       const past = h.past === true || (h.today !== true && h.plainDue !== true && pastDays !== null && pastDays >= 1);
       dues.set(h.id, {
         due: h.due.trim(),
@@ -1772,6 +1822,7 @@ export class Self {
           ...(lanes.overdue === undefined || lanes.overdue.length === 0 || req.omit !== undefined ? {} : { horizonOverdue: lanes.overdue }),
           // How many open threads are parked: "Still open"'s count line says so (P2, 2026-10-28).
           ...(lanes.parked === undefined || lanes.parked === 0 || req.omit !== undefined ? {} : { threadsParked: lanes.parked }),
+          ...(lanes.resting === undefined || lanes.resting.length === 0 || req.omit !== undefined ? {} : { threadsResting: lanes.resting }),
           ...(req.elsewhereShorter === undefined || req.elsewhere === undefined || req.omit !== undefined
             ? {}
             : { elsewhereShorter: req.elsewhereShorter }),
@@ -3597,7 +3648,7 @@ export class Self {
      *  episode's meta, and on the chapter's summary (2026-10-01; the copy
      *  until 2026-10-15). `summary`: the chapter's summary memory, in the
      *  session's own words (2026-10-15) — written once per chapter. */
-    opts: { day?: number; title?: string; happenedOn?: string; model?: string; scope?: string; about?: AboutMark; summary?: string } = {},
+    opts: { day?: number; title?: string; happenedOn?: string; model?: string; scope?: string; about?: AboutMark; summary?: string; host?: string } = {},
   ): ChapterAppend {
     const d = opts.day ?? this.store.livedDay();
     if (sessionId.trim().length === 0) {
@@ -3635,6 +3686,7 @@ export class Self {
     if (opts.model !== undefined) append.model = opts.model;
     if (opts.scope !== undefined && opts.scope.length > 0) append.scope = opts.scope;
     if (opts.about !== undefined) append.about = opts.about;
+    if (opts.host !== undefined && opts.host.length > 0) append.host = opts.host;
     const written = appendChapter(this.store, state, gatedText, append);
     // WHICH CHAPTER THIS IS, by place among the engine headings — the number
     // a summary carries and an address names (`epi_…#N`).
@@ -3851,6 +3903,10 @@ export class Self {
     // Until then every summary was born with none. An episode from before
     // folders has none to give, and its summary none either.
     const folder = this.store.row(input.episodeId)?.origin_scope ?? null;
+    // A READER HOST'S CHAPTER (option B, `episodes.ts#CHAPTER_HOSTS_META`): its
+    // summary is that model's words too, so it carries the host as every row
+    // a reader host writes does (`reader-note.ts#isReaderHostRow`).
+    const readerHost = chapterHosts(doc.meta)[String(input.chapter)];
     const put: Parameters<Store["put"]>[0] = {
       type: "memory",
       kind: "self",
@@ -3862,6 +3918,7 @@ export class Self {
         [SUMMARY_CHAPTER_META]: input.chapter,
         [CHAPTER_SUMMARY_META]: input.kind,
         [CLAIMED_DEFAULT_SPELLED]: true,
+        ...(readerHost === undefined ? {} : { [HOST_META_KEY]: readerHost }),
       },
       source: "episode",
       origin: { session: input.sessionId, ref: input.episodeId, ...(folder === null || folder.length === 0 ? {} : { scope: folder }) },
@@ -4126,6 +4183,7 @@ export class Self {
     // a caller that names only the date is read by it.
     const today = at ?? this.store.today();
     const due = (h: HorizonItem): string => h.due?.trim() ?? "";
+    const lastDue = (h: HorizonItem): string => daySpan(due(h))?.last ?? due(h);
     // Listed: due today, a plain reminder due the day it is read
     // (`plainDue`), or no date to count it by. Past its date (`past`, or a
     // day before today) is counted as overdue, not listed (2026-10-16,
@@ -4141,7 +4199,8 @@ export class Self {
     // Until then every overdue item was a count with five bare ids.
     const lateAll = all.filter(late);
     const oldest = [...lateAll]
-      .sort((a, b) => (due(a) < due(b) ? -1 : due(a) > due(b) ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      // By the day each became overdue: a range by its last day (2026-11-16).
+      .sort((a, b) => (lastDue(a) < lastDue(b) ? -1 : lastDue(a) > lastDue(b) ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
       .slice(0, Math.max(0, this.tunables.COMING_UP_OVERDUE_LISTED));
     const oldestIds = new Set(oldest.map((h) => h.id));
     const listed = [...all.filter(now), ...oldest];

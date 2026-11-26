@@ -1,9 +1,9 @@
 {
   "name": "counterparts",
-  "version": "0.3.54",
+  "version": "0.4.0",
   "private": true,
   "description": "The Counterparts Claude Code plugin. Generated from github.com/mlapeter/counterparts by tools/plugin-bundle/build.ts.",
-  "license": "MIT",
+  "license": "BUSL-1.1",
   "type": "module",
   "dependencies": {
     "counterparts-model-potion": "0.1.0"

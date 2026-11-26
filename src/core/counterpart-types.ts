@@ -1,6 +1,7 @@
 /** The composition root's option, input and report shapes (moved out of `counterpart.ts`, 2026-10-11). */
 import type { FlushReport } from "./associate/index.js";
 import type { MintResult } from "./mint.js";
+import type { ReaderSelf } from "./reader-note.js";
 import type { Stance } from "./observer.js";
 import type { ToldSurface } from "./told.js";
 import type { PlainDue } from "./prospective/index.js";
@@ -347,6 +348,22 @@ export interface CounterpartOptions extends Stance {
    */
   pageWriterMode?: PageWriterMode;
   /**
+   * THE MORNING SHARE, as the host wants it (2026-11-13, an experiment,
+   * lightly held): `off` and the reflection still writes its entry but offers
+   * no share (`reason: "host-off"`), and a share offered before is not
+   * delivered. Absent or `on`: today's behavior.
+   */
+  shares?: "on" | "off";
+  /**
+   * At most this many morning shares offered a week — by the reflections dated
+   * in the last 7 calendar days, in the store's zone
+   * (`REFLECT_TUNABLES.SHARE_WEEK_DAYS`); past it, none is offered
+   * (`reason: "weekly-cap"`). Every offered share counts, told or not yet.
+   * 0 is the same as `off` (`reason: "host-off"`). Absent, or not a number of
+   * zero or more: no cap.
+   */
+  sharesPerWeek?: number;
+  /**
    * Which surface the door that opens this store serves (EX1, 2026-11-04):
    * `local` from the console, the hooks, the night run and the stdio memory
    * server; `hosted` from hosted's own server. A store whose starter memories
@@ -395,6 +412,14 @@ export interface WakeOutcome extends WakeResult {
    * here. Empty when it kept none or the published bundle was delivered.
    */
   readonly threads?: readonly string[];
+  /**
+   * The open memories this delivery listed under "Still open", whatever its
+   * road: the shaped and assembled ones' `threads`, or the published bundle's
+   * (`self/#THREADS_SHOWN_KEY`) when it was delivered as it was. The host
+   * records them as raised (`Counterpart#noteStillOpenShown`; the putty,
+   * 2026-11-13). Absent on a read that isn't a delivery.
+   */
+  readonly stillOpenShown?: readonly string[];
   /** The head tag carries `WakeHere.headFields` (2026-10-20, ONE TAG). */
   readonly tagged?: boolean;
   /**
@@ -464,6 +489,16 @@ export interface WakeHere {
    * it was shown (RF1). Absent: a start.
    */
   readonly source?: string;
+  /**
+   * A HOST WITH NO USE FOR HANDOFFS (2026-11-16, journal finding 18): one that
+   * runs its own nights (`McpServerOptions.nights: "host"`), whose continuity
+   * is its own record. True: the wake reads no handoff and says nothing of one
+   * (no "No handoff here", no "Handoff, …" or "Last handoff" line, no older
+   * handoffs) and names no other open session ("Open here now"), on the shaped
+   * road and the assembled one. "Last here" and "Since, here" stay. Absent:
+   * as before. `session_end`'s handoff field is unchanged.
+   */
+  readonly withoutHandoffs?: boolean;
 }
 
 /** One session in the host's registry, as `WakeHere.sessions` hands it. */
@@ -522,6 +557,10 @@ export interface DepositFacts {
   readonly inherited: readonly FactField[];
   /** The memory they were taken from, when any was. */
   readonly from: string | null;
+  /** A plan status (`planned`, `proposed`, `asked`) the revised memory had and
+   *  this one did NOT carry, because the write closed it in words (2026-11-19,
+   *  `counterpart-deposit.ts#carryFacts`). Absent otherwise. */
+  readonly planDropped?: MemoryStatus;
 }
 
 export interface DepositContext {
@@ -553,6 +592,18 @@ export interface DepositContext {
   ownSpanHash?: string | null;
   /** The model writing it, from host state (`MintOptions.model`); absent = NULL. */
   model?: string;
+  /**
+   * A READER HOST's write (2026-11-09, CX2, `reader-note.ts`): the host's name,
+   * written to meta (`MintOptions.host`). Absent for the counterpart's own hosts.
+   */
+  host?: string;
+  /**
+   * A reader's note about ITSELF (CX2): kept, labelled, recallable, never
+   * identity material. The door sets it and sends `about` as null beside it.
+   */
+  readerSelf?: ReaderSelf;
+  /** A reader host's own feelings, said-by and `us`, as meta (CX2 fix round, option B; `reader-note.ts`). */
+  readerMeta?: Readonly<Record<string, unknown>>;
   /**
    * Memories the same call wrote before this one (a dump's earlier entries):
    * the writer's own words of the same moment, never read as an earlier state
@@ -597,7 +648,8 @@ export type DepositReason =
 /**
  * One plain reminder, claimed and due to be told (`Counterpart.plainReminders`).
  * The record `prospective/` hands out, plus `what`: the memory's title or its
- * first line, which is the one piece of the memory's own words a host needs to
+ * first line (or, when that lead names another day, the sentence that names
+ * this one's: `counterpart.ts#plainWhat`), which is the one piece of the memory's own words a host needs to
  * say it. The sentence around it is the host's.
  */
 export interface PlainReminder extends PlainDue {
@@ -677,6 +729,23 @@ export interface DepositResult {
    */
   readonly aboutCarried?: { readonly mark: AboutMark; readonly from: string };
   /**
+   * A reader host's note about itself (2026-11-09, CX2, `reader-note.ts`):
+   * sent so by the door, or made so because a revision would have carried `me`.
+   */
+  readonly readerSelf?: ReaderSelf;
+  /**
+   * A reader host's note about itself and the owner (2026-11-10, option B,
+   * `reader-note.ts`): sent `about: us` at the door, or made so because a
+   * revision would have carried `us`.
+   */
+  readonly readerUs?: ReaderSelf;
+  /**
+   * A reader host's `updates` at the counterpart's identity, not taken (option
+   * B, 2026-11-10, `counterpart-deposit.ts#readerIdentityTarget`): the memory it
+   * named is left as it was, and this one stands on its own.
+   */
+  readonly readerHeld?: { readonly over: string; readonly about: "me" | "us" | null; readonly why: string };
+  /**
    * The title, when the writer sent none and this revision took the one of
    * the memory it revises (2026-10-14, `counterpart-deposit.ts#carryTitle`).
    */
@@ -720,6 +789,12 @@ export interface DepositReminder {
   /** A repeat — sent or carried — that the new date cannot take (only a day
    *  repeats), so it was dropped: said in the answer, never silently lost. */
   readonly recurringDropped?: boolean;
+  /** The date of a one-off reminder a close in words (`unresolved: false`)
+   *  spent while it was still ahead of the writer's day (2026-11-19): said
+   *  loudly in the reply, so a wrong drop can be put back. */
+  readonly droppedAhead?: string;
+  /** Beside `droppedAhead`: the mode it had, for the put-back the reply teaches. */
+  readonly droppedRemind?: "plain" | "quiet";
   /** Which fields came from `from` because the author left them out. */
   readonly inherited: readonly ("eventDate" | "remind" | "recurring")[];
   /** False only when clearing `from`'s date failed (evented). */
@@ -759,6 +834,10 @@ export interface ReminderCarryPlan {
   readonly from: string | null;
   readonly inherited: readonly ("eventDate" | "remind" | "recurring")[];
   readonly recurringDropped?: boolean;
+  /** The date a close in words spent while still ahead (2026-11-19; `DepositReminder.droppedAhead`). */
+  readonly droppedAhead?: string;
+  /** Its mode then (`DepositReminder.droppedRemind`). */
+  readonly droppedRemind?: "plain" | "quiet";
   /**
    * A `done` at a REPEATING reminder (2026-10-20): the memory holding it,
    * whose open occurrence the deposit closes. `from` is null then: nothing is

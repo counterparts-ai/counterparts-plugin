@@ -19,14 +19,15 @@ import {
   REMINDER_SPENT_BY_META,
 } from "./reconsolidation.js";
 import type { SlotOutcome, HeldUpdate } from "./reconsolidation.js";
-import { isDay, occurrenceOnOrAfter } from "./time.js";
+import { isDay, occurrenceOnOrAfter, parseCalendarDate } from "./time.js";
 import type { Recurrence } from "./time.js";
 import { markWakeBehind } from "./self/index.js";
 import { ownerNames } from "./sleep/index.js";
 import { isBeliefRow } from "./recall/index.js";
 import { headOf } from "./recall/standing.js";
 import { noteCloseHintTaken } from "./close-hint.js";
-import { statusOf, inheritFrom, occurredOnOf, saidByOf } from "./store/index.js";
+import { READER_US_META_KEY, isCounterpartIdentityRow, isReaderHostRow, readerSelfOfRow, readerUsOfMeta, readerUsOfRow } from "./reader-note.js";
+import { PLAN_STATUSES, statusOf, inheritFrom, occurredOnOf, saidByOf } from "./store/index.js";
 import type { AboutMark, MemoryRow, Inherited, MemoryStatus } from "./store/index.js";
 import type {
   DepositContext,
@@ -184,6 +185,10 @@ export async function deposit(
     ...(ctx.ownSpanHash === undefined ? {} : { ownSpanHash: ctx.ownSpanHash }),
     ...(ctx.cover === undefined ? {} : { cover: ctx.cover }),
     resolveUpdates: (declared, content) => cp["resolveUpdatesFor"](ctx.scope, declared, content),
+    // A READER'S NOTE NEVER BLOCKS THE COUNTERPART'S OWN WRITE (option B,
+    // 2026-11-10): the same words from the counterpart's host land as its own.
+    // The other way round (a reader repeating the counterpart) stays a repeat.
+    ...(ctx.host === undefined ? { repeats: (prior: { id: string }) => !mintedReaderNote(cp, prior.id) } : {}),
   };
   // The claim waits for the memory (`settleProposal`, below the mint).
   const result = await prepareProposal(cp.spans, draft, submit);
@@ -215,16 +220,28 @@ export async function deposit(
   // `changed` or `corrected` at a memory that looks unrelated is HELD. The
   // proposal goes on without its `updates`, so nothing is linked, carried
   // over, closed or settled; the hold is recorded and handed back.
-  const held = await cp["guardUpdate"](result.proposal, ctx);
-  const carry = cp["carryReminder"](held === null ? result.proposal : withoutUpdates(result.proposal), ctx.facts?.status ?? null);
+  // A READER HOST NEVER REVISES THE COUNTERPART'S IDENTITY (option B,
+  // 2026-11-10): an `updates` at a memory about me or us, a core one or a
+  // belief goes on without it, so nothing is linked, carried, closed, faded or
+  // settled; the new memory is the reader's own note, and the result says why.
+  const readerHeld = ctx.host === undefined ? null : readerIdentityTarget(cp, result.proposal);
+  const held = readerHeld === null ? await cp["guardUpdate"](result.proposal, ctx) : null;
+  const carry = cp["carryReminder"](held === null && readerHeld === null ? result.proposal : withoutUpdates(result.proposal), ctx.facts?.status ?? null, ctx.at ?? null);
   // v12: the writer's three fields, a revision's carried over where unsent.
-  const facts = cp["carryFacts"](carry.proposal, ctx.facts);
+  // A plan status is dropped by a close in words only at a DATED memory (its reminder, or a repeat's occurrence).
+  const carried = cp["carryFacts"](carry.proposal, ctx.facts, carry.from !== null || carry.occurrence !== undefined);
+  // A READER HOST NEVER WRITES `said_by = self` (CX2 fix round, `reader-note.ts`):
+  // in this store `self` is the counterpart, so not even one a revision would carry.
+  const facts = carried !== null && ctx.host !== undefined && carried.saidBy === "self" ? { ...carried, saidBy: null } : carried;
   const withFacts: Proposal = facts === null ? carry.proposal : { ...carry.proposal, facts: { ...(facts.occurredOn === null ? {} : { occurredOn: facts.occurredOn }), ...(facts.saidBy === null ? {} : { saidBy: facts.saidBy }), ...(facts.status === null ? {} : { status: facts.status }) } };
   // Its title, a revision's carried over when none was sent — unless this
   // write closes a dated memory (2026-10-14).
   // A `done` revision closes too, for the title (review of #493): "Plan: X"
   // on the memory that says X was done reads as still open.
-  const closes = (carry.from !== null && carry.proposal.eventDate === null) || ctx.facts?.status === "done";
+  // A repeat's occurrence closed in words (`unresolved: false`, 2026-11-19)
+  // closes too: "Sweep the kiln room" on the memory that says it was swept
+  // this time reads as the reminder itself, as it does after a `done`.
+  const closes = (carry.from !== null && carry.proposal.eventDate === null) || carry.occurrence !== undefined || ctx.facts?.status === "done";
   const titled = carryTitle(cp, withFacts, closes);
   const titledProposal: Proposal = titled.carried === undefined ? withFacts : { ...withFacts, title: titled.carried.title };
   // v14, lane B: its tags, a revision's carried over when none were sent.
@@ -242,17 +259,58 @@ export async function deposit(
   // call, a prompt or the session's own limits keeps no date, thread or me/us.
   const plumbing = ownPlumbingOf(cp, minting, carry.from, ctx.about, carriedAbout?.about ?? null);
   const minting2: Proposal = plumbing === null ? minting : plumbing.proposal;
-  const about = plumbing !== null && carriedAbout !== null && plumbing.aboutRefused === carriedAbout.about ? null : carriedAbout;
+  const unplumbed = plumbing !== null && carriedAbout !== null && plumbing.aboutRefused === carriedAbout.about ? null : carriedAbout;
   const sentAbout = plumbing !== null && plumbing.aboutRefused !== null && plumbing.aboutRefused === ctx.about ? undefined : ctx.about;
+  // A READER HOST'S REVISION (2026-11-09, CX2, `reader-note.ts`): a write from a
+  // host whose model is not the counterpart never takes `me` from the memory it
+  // revises — that would put the reader's words in the counterpart's identity —
+  // so an inherited `me` makes it the reader's note about itself, as a sent one
+  // does at the door. And a note about itself carries no `me` or `us` at all.
+  // A READER'S REVISION OF ITS OWN NOTE stays its own (review of a7c9bd74):
+  // the note carries no mark to inherit, so its kind — about itself, or itself
+  // and the owner — is read off the note it revises, when no mark was sent.
+  const ownTarget =
+    ctx.host !== undefined && (ctx.about === undefined || ctx.about === null) && ctx.readerSelf === undefined && readerUsOfMeta(ctx.readerMeta ?? null) === null
+      ? (carry.proposal.updates?.resolved ?? null)
+      : null;
+  const ownRow = ownTarget === null ? undefined : cp.store.row(ownTarget);
+  const inheritsSelf = readerSelfOfRow(ownRow) !== null;
+  const inheritsUs = !inheritsSelf && readerUsOfRow(ownRow) !== null;
+  const readerSelf =
+    ctx.readerSelf ??
+    (ctx.host !== undefined && (unplumbed?.about === "me" || readerHeld?.about === "me" || inheritsSelf) ? { host: ctx.host, model: ctx.model ?? null } : undefined);
+  // And `us` the same way (option B, 2026-11-10): from a reader host it is the
+  // owner and THAT model, so an inherited `us` makes the revision the reader's
+  // `us` note, as a sent one does at the door. A note about itself wins.
+  const readerUs =
+    readerSelf !== undefined
+      ? undefined
+      : (readerUsOfMeta(ctx.readerMeta ?? null) ??
+        (ctx.host !== undefined && (unplumbed?.about === "us" || readerHeld?.about === "us" || inheritsUs) ? { host: ctx.host, model: ctx.model ?? null } : undefined));
+  const readerMeta: Readonly<Record<string, unknown>> | undefined =
+    readerUs === undefined
+      ? ctx.readerMeta === undefined || readerSelf === undefined
+        ? ctx.readerMeta
+        : Object.fromEntries(Object.entries(ctx.readerMeta).filter(([k]) => k !== READER_US_META_KEY))
+      : { ...(ctx.readerMeta ?? {}), [READER_US_META_KEY]: { host: readerUs.host, model: readerUs.model } };
+  const readerOwn = readerSelf !== undefined || readerUs !== undefined;
+  const about = readerOwn && (unplumbed?.about === "me" || unplumbed?.about === "us") ? null : unplumbed;
   let mint: MintResult;
   try {
     mint = mintProposal(cp.store, minting2, {
       self: cp.self,
       channel: "authored",
       ...(plumbing === null ? {} : { ownPlumbing: plumbing.cue }),
-      ...(about !== null ? { about: about.about, inheritedAbout: about } : sentAbout === undefined ? {} : { about: sentAbout }),
+      ...(about !== null
+        ? { about: about.about, inheritedAbout: about }
+        : sentAbout === undefined || (readerOwn && (sentAbout === "me" || sentAbout === "us"))
+          ? {}
+          : { about: sentAbout }),
       ...(ctx.model === undefined ? {} : { model: ctx.model }),
       ...(ctx.writeUp === undefined ? {} : { writeUp: ctx.writeUp }),
+      ...(ctx.host === undefined ? {} : { host: ctx.host }),
+      ...(readerSelf === undefined ? {} : { readerSelf }),
+      ...(readerMeta === undefined ? {} : { readerMeta }),
       onEvent: (name, data) => cp["emit"](name, undefined, data),
     });
   } catch (err) {
@@ -358,7 +416,39 @@ export async function deposit(
     ...(titled.asked ? { titleAsked: true as const } : {}),
     ...(slot === null ? {} : { slot }),
     ...(plumbing === null ? {} : { ownPlumbing: { cue: plumbing.cue, dropped: plumbing.dropped, aboutRefused: plumbing.aboutRefused } }),
+    ...(readerSelf === undefined ? {} : { readerSelf }),
+    ...(readerUs === undefined ? {} : { readerUs }),
+    ...(readerHeld === null ? {} : { readerHeld }),
   };
+}
+
+/**
+ * THE COUNTERPART'S IDENTITY A READER HOST'S `updates` NAMES (option B,
+ * 2026-11-10), or null: a memory marked me or us, a core one (promoted, or in
+ * the identity band), or a belief. Any way the address was found — declared or
+ * read by content. Never throws: a row it cannot read is not held.
+ */
+function readerIdentityTarget(cp: Counterpart, p: Proposal): { over: string; about: "me" | "us" | null; why: string } | null {
+  const target = p.updates?.resolved ?? null;
+  if (target === null) return null;
+  try {
+    const row = cp.store.row(target);
+    if (row === undefined || !isCounterpartIdentityRow(row)) return null;
+    const about = row.about === "me" || row.about === "us" ? row.about : null;
+    if (about !== null) return { over: target, about, why: `about-${about}` };
+    return { over: target, about: null, why: isBeliefRow(row) ? "belief" : "core" };
+  } catch {
+    return null;
+  }
+}
+
+/** Did this proposal mint a reader host's own note (`reader-note.ts`)? Never throws: unknown reads as no. */
+function mintedReaderNote(cp: Counterpart, proposalId: string): boolean {
+  try {
+    return cp.store.list({ type: "memory", originRef: proposalId }).some((id) => isReaderHostRow(cp.store.row(id)));
+  } catch {
+    return false;
+  }
 }
 
 /** The marks a plumbing memory may not carry: about me, the two of us, or the owner (TC1; owner after review of #751). */
@@ -658,7 +748,7 @@ export function carryTitle(cp: Counterpart, p: Proposal, closes: boolean): { car
  * keeps its own three, which describe its words truly. Null when nothing
  * was sent and nothing carried.
  */
-export function carryFacts(cp: Counterpart, p: Proposal, sent: SentFacts | undefined): DepositFacts | null {
+export function carryFacts(cp: Counterpart, p: Proposal, sent: SentFacts | undefined, targetDated = false): DepositFacts | null {
   const target = p.updates?.method === "declared" ? p.updates.resolved : null;
   let row: MemoryRow | undefined;
   try {
@@ -674,11 +764,24 @@ export function carryFacts(cp: Counterpart, p: Proposal, sent: SentFacts | undef
   };
   const occurredOn = pick("occurredOn", sent?.occurredOn, occurredOnOf(row?.occurred_on ?? null));
   const saidBy = pick("saidBy", sent?.saidBy, saidByOf(row?.said_by ?? null));
-  const status = pick("status", sent?.status, statusOf(row?.status ?? null));
+  // A CLOSE IN WORDS CARRIES NO PLAN (2026-11-19, follow-up of #854): a
+  // revision that sends `unresolved: false` and no date of its own says the
+  // thing is closed, so a `planned`, `proposed` or `asked` it would inherit
+  // reads it as still a plan — `owedOf` kept a quiet dated one overdue, and
+  // the handoff's plans and the night's plan checks list it. The status is
+  // not carried, and the reply says so (`planDropped`); a sent one still
+  // wins. Only at a DATED memory (`targetDated`), past or ahead, quiet or
+  // plain: an undated plan revised with the flag keeps its status. A write
+  // that sends a new date beside the flag is a moved plan, and keeps it.
+  const priorStatus = statusOf(row?.status ?? null);
+  const closesInWords = p.threadSaid === true && p.unresolved === false && p.dateIntent?.eventDate !== "set" && targetDated;
+  const planDropped = sent?.status === undefined && closesInWords && priorStatus !== null && PLAN_STATUSES.includes(priorStatus) ? priorStatus : null;
+  const status = pick("status", sent?.status, planDropped === null ? priorStatus : null);
+  const dropped = planDropped === null ? {} : { planDropped, from: target as string };
   if (occurredOn === null && saidBy === null && status === null && inherited.length === 0) {
-    return sent === undefined || Object.keys(sent).length === 0 ? null : { occurredOn, saidBy, status, inherited, from: null };
+    return (sent === undefined || Object.keys(sent).length === 0) && planDropped === null ? null : { occurredOn, saidBy, status, inherited, from: null, ...dropped };
   }
-  return { occurredOn, saidBy, status, inherited, from: inherited.length > 0 ? (target as string) : null };
+  return { occurredOn, saidBy, status, inherited, from: inherited.length > 0 ? (target as string) : null, ...dropped };
 }
 
 /**
@@ -833,7 +936,7 @@ export function closeThread(cp: Counterpart, p: Proposal, successor: string): { 
  * a reminder that faded or was put away is not revived onto a live row by a
  * revision that did not ask for it.
  */
-export function carryReminder(cp: Counterpart, p: Proposal, sentStatus: MemoryStatus | null = null): ReminderCarryPlan {
+export function carryReminder(cp: Counterpart, p: Proposal, sentStatus: MemoryStatus | null = null, writerDay: string | null = null): ReminderCarryPlan {
   const intent = p.dateIntent;
   const target = p.updates?.method === "declared" ? p.updates.resolved : null;
   const none: ReminderCarryPlan = { proposal: p, from: null, inherited: [] };
@@ -855,7 +958,29 @@ export function carryReminder(cp: Counterpart, p: Proposal, sentStatus: MemorySt
   // A `done` SPENDS IT (review of #427, 2026-10-11): a write that says the
   // dated thing is done, and sends no date, does not inherit one to fire on
   // a plan already carried out — the rule the one door keeps for a settle.
-  const spent = intent.eventDate === "absent" && sentStatus === "done";
+  // CLOSED IN WORDS SPENDS A REMINDER TOO (2026-11-18): `unresolved: false`
+  // sent at a plain or repeating reminder, with no date of its own, is the
+  // close the tools teach ("its id with `eventDate: null` or `unresolved:
+  // false`"). It carried the date and the plain mode over before, so the
+  // "closed" reminder stayed owed. Now it reads as a `done`: a one-off's date
+  // drops, a repeat's occurrence closes. A quiet dated item keeps its date:
+  // there the date is often when the thing happened, and it reads "Was".
+  // The mode is the prior's OR the one sent (2026-11-19, follow-up of #854):
+  // `remind: "plain"` sent beside the close at a quiet thread would otherwise
+  // carry its date over as a plain reminder, overdue from the day it was
+  // closed. A plain reminder sent `remind: "quiet"` still closes, as before.
+  // A ONE-OFF STILL AHEAD IS SPENT TOO, AND SAID LOUDLY (2026-11-19,
+  // coordinator's call on #855's review): "done early" closed in words is the
+  // close the tools teach, and keeping the date would fire a plain line on a
+  // done thing and leave it overdue. A date wrongly dropped is said at write
+  // time (`droppedAhead`, the reply's note) and can be put back.
+  const aReminder = priorMode === "plain" || intent.remind === "plain" || priorRule !== null;
+  const closedInWords = p.threadSaid === true && p.unresolved === false && aReminder;
+  const today = writerDay !== null && isDay(writerDay) ? writerDay : cp.store.today();
+  const first = parseCalendarDate(priorDate)?.first ?? null;
+  // A `done` sent with it is done early, not a guess: no "if it still stands".
+  const droppedAhead = intent.eventDate === "absent" && closedInWords && sentStatus !== "done" && priorRule === null && first !== null && first > today;
+  const spent = intent.eventDate === "absent" && (sentStatus === "done" || closedInWords);
   // DONE FOR THIS TIME (2026-10-20, Mike's go, an experiment, lightly held):
   // a `done` at a REPEATING reminder, with no date and no `recurring: null`
   // sent, is this occurrence done — the backup ran this Tuesday — not the
@@ -890,6 +1015,7 @@ export function carryReminder(cp: Counterpart, p: Proposal, sentStatus: MemorySt
     from,
     inherited,
     ...(wanted !== null && recurring === null ? { recurringDropped: true } : {}),
+    ...(droppedAhead ? { droppedAhead: priorDate, droppedRemind: priorMode } : {}),
   };
 }
 
@@ -996,6 +1122,7 @@ export function moveReminder(cp: Counterpart, carry: ReminderCarryPlan, successo
     remind: carry.proposal.remind,
     recurring: carry.proposal.recurring ?? null,
     ...(carry.recurringDropped === true ? { recurringDropped: true } : {}),
+    ...(carry.droppedAhead === undefined ? {} : { droppedAhead: carry.droppedAhead, droppedRemind: carry.droppedRemind ?? "quiet" }),
     inherited: carry.inherited,
     moved,
   };

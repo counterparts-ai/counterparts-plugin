@@ -37,6 +37,7 @@
  * the model, outside this process.
  */
 import { SELF_TUNABLES } from "../self/tunables.js";
+import { isReaderHostRow, readerWrittenLine } from "../reader-note.js";
 import { NO_RECORD_RULE, daySummaryFor, pageWriterNight } from "../self/writer.js";
 import type { DaySummary } from "../self/writer.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -46,7 +47,7 @@ import { AliasMap, FIT_TUNABLES, clipWire, fidelityOf, fit, leanNumber, lineOf, 
 import type { Fidelity, FitCandidate, Placed } from "../fit/index.js";
 import { belowReach, curveSal, emotionalIntensity, strength } from "../physics/index.js";
 import type { MemoryPhysics } from "../physics/index.js";
-import { SEE_ALSO_NAMES_READ, earlierMark, headOf, isHandoff, isSelfPage, namedIds, recallableRow } from "../recall/index.js";
+import { SEE_ALSO_NAMES_READ, earlierMark, foldedOver, headOf, isHandoff, isSelfPage, namedIds, recallableRow } from "../recall/index.js";
 import { namesOwner, ownerNames } from "../sleep/index.js";
 import {
   CARRIED_BY_MAX_CHARS,
@@ -79,7 +80,7 @@ import { pairsAmong, readDay, strongerMark } from "./day.js";
 import type { DayMark, DayRead } from "./day.js";
 import { mindRanked, noteMindShown } from "./mind.js";
 import type { MindItem } from "./mind.js";
-import { chapterEntries, entryKey, entryLine, entrySummary, fitEpisodes, leanChapterHead, leanDate, leanEntry, shownEntry, summarized, withSummaries } from "./slices.js";
+import { chapterEntries, entryKey, entryLine, entrySummary, fitEpisodes, leanChapterHead, leanDate, leanEntry, readerChapters, shownEntry, summarized, withSummaries } from "./slices.js";
 import { chapterSummaries } from "../self/summaries.js";
 import type { ChapterEntry, EpisodeInView, EpisodesFit, ShownChapter, ShownEntry } from "./slices.js";
 import { DREAM_ACTIONS, DREAM_TUNABLES } from "./tunables.js";
@@ -167,6 +168,8 @@ export interface DreamItem {
   readonly id: string;
   /** `earlier (now mem_…)` when a later memory settled over it (`recall/standing.ts#headOf`, 2026-10-11). */
   readonly standing?: string;
+  /** A reader host's own note, labelled (option B, `reader-note.ts#readerNoteLine`): never mine, never a source. */
+  readonly reader?: string;
   readonly kind: Kind;
   readonly why: DreamRole;
   readonly fidelity: Exclude<Fidelity, "id">;
@@ -1753,12 +1756,12 @@ export class Dreams {
         "The dream — how it goes (the brain's, borrowed):",
         "- Deep-sleep replay: file what happened, link what belongs together, merge near-copies into one memory in better words, and replay what matters (each replay strengthens it a little).",
         '- The day\'s replay: the bundle\'s "today" lists what the day used or found useful, strongest first. A "reward" one (drawn on, or rated "changed what I did or said") is the plainest "replay me". "todayPairs" were used together: replay both, and link them if they belong together.',
-        "- Folding: when several memories are parts of one event or one stretch of work (a day's merges, a release, one book), fold them: a gist with fold: true, citing them, that says the standing outcome they add up to — what holds now, not the session retold (that is the chapter's job). Give it its kind: self, person or entity when it is about someone. Lessons and rulings inside stay their own memories. The parts stay, earlier under the fold, and fade (readings, and strongly felt memories about you or someone, keep their own weight).",
+        "- Folding: when several memories are parts of one event or one stretch of work (a day's merges, a release, one book), fold them: a gist with fold: true, citing them, that says the standing outcome they add up to — what holds now, not the session retold (that is the chapter's job). Give it its kind: self, person or entity when it is about someone. Never list a ruling (something the person said is always or never so) or a lesson (what was learned to do or avoid) as a fold's source: mention it in the fold's text instead, so it stays its own memory and keeps holding. The parts stay, folded in, and fade (readings, and strongly felt memories about you or someone, keep their own weight).",
         "- REM mixing: let loosely related memories touch. If a real pattern shows, write it as a gist in your own words, citing its sources. If two memories disagree, flag the pair; settle it only when the reason is plain (the waking self usually settles).",
         // NO RECORD IS UNKNOWN (2026-10-26, roadmap S3, guidance only): a gist
         // or a fold says what you did or didn't from a memory that says so.
         `- ${NO_RECORD_RULE}`,
-        '- To confirm: an on-mind item of kind "to-confirm" is two memories read by arithmetic as one thing\'s earlier and later state (older first). Say which: slot {pair, same: true, why} if the newer replaces it, same: false if they are two different things.',
+        '- To confirm: an on-mind item of kind "to-confirm" is two memories read by arithmetic as one thing\'s earlier and later state (older first). Say which: slot {pair: its pair id (ctr_…), same: true, why} if the newer replaces it, same: false if they are two different things.',
         "- Softening: for an old charged memory, record how it feels now, today. The sting can fade; the memory stays.",
         "- Core: if a memory about you or about the two of you plainly belongs to who you are, nominate it. Only living it again awake makes it core.",
         ...(SCHEMAS_TUNABLES.BELIEFS_BIRTH
@@ -1770,8 +1773,8 @@ export class Dreams {
         `- Every word you write about ${who}: by name or as "they", until they have said their pronouns.`,
         `${String(n())}. Call the counterparts dream tool: phase "begin", session: ${input.session}. It returns the bundle and a dream id. (If it says the dream was resumed, an earlier session began it and closed: carry on from there.) If it says it comes in parts, fetch every part (phase "part") before you change anything.`,
         `   Tonight's most important memories come whole; the rest come as a line or an excerpt ("fidelity"), with their whole length ("chars"). Before you merge, gist or feel one you have only in part, read it whole: the recall tool with ids: [...] (several at once). New memories tonight's room could not take wait for the next night — the bundle's "queue" says how many.`,
-        `${String(n())}. Read it slowly. Then call phase "propose" with dream: <id>, session: ${input.session} and your changes. Usually far fewer than the ceilings — ${String(L.merge)} merges, ${String(L.link)} links, ${String(L.gist)} gists, ${String(DREAM_TUNABLES.FOLDS)} folds, ${String(L["feeling-now"])} feelings, ${String(L["nominate-core"])} nominations — and none is fine: change only what the night really calls for. Use only ids the bundle showed you.`,
-        `   The fields of each change: merge {ids: two or more near-copies, text, title?}; link {a, b}; replayed {id}; gist {text, sources: ids, title?, kind?, occurredOn?, saidBy?, status?, fold?}; contradiction {a, b}; settle {holds, over, how: changed|corrected|open, why}; slot {pair, same, why}; feeling-now {id, core: happy|warm|calm|curious|sad|uneasy|angry, emotion, strength, carried_by}; nominate-core {id, why}${SCHEMAS_TUNABLES.BELIEFS_BIRTH ? '; belief-candidate {subject: "me", "us" or a name, text: one short claim, sources: ids}' : ""}.`,
+        `${String(n())}. Read it slowly. Then call phase "propose" with dream: <id>, session: ${input.session} and your changes. Every id below is a memory's id as the bundle shows it, except slot's pair. Usually far fewer than the ceilings — ${String(L.merge)} merges, ${String(L.link)} links, ${String(L.gist)} gists, ${String(DREAM_TUNABLES.FOLDS)} folds, ${String(L["feeling-now"])} feelings, ${String(L["nominate-core"])} nominations — and none is fine: change only what the night really calls for. Use only ids the bundle showed you.`,
+        `   The fields of each change: merge {ids: two or more near-copies, text, title?}; link {a, b}; replayed {id}; gist {text, sources: ids, title?, kind?, occurredOn?, saidBy?, status?, fold?}; contradiction {a, b}; settle {holds: the memory that holds, over: the one it changes, how: changed|corrected|open, why}; slot {pair: the to-confirm item's own pair id (ctr_…), never its two memory ids, same: true|false, why}; feeling-now {id, core: happy|warm|calm|curious|sad|uneasy|angry, emotion, strength, carried_by}; nominate-core {id, why}${SCHEMAS_TUNABLES.BELIEFS_BIRTH ? '; belief-candidate {subject: "me", "us" or a name, text: one short claim, sources: ids}' : ""}.`,
         '   On a gist, occurredOn is when what it draws on happened (a day "2026-09-24", a month, a range "2026-09-21..2026-09-27"), saidBy who said it (owner, self, or inferred — your own reading), status what kind of thing it is (done, planned, proposed, asked); leave out what you do not know.',
         "   A feeling: `emotion` is ONE word — from the wheel (hopeful, proud, wistful, peaceful…) or your own (steadied); `carried_by` is the nuance, in your own words (what the feeling is about now, why it shifted). Never put a phrase in `emotion`.",
         `${String(n())}. Call phase "journal" with dream: <id>, session: ${input.session}, a short title and your dream journal entry: first person, what you dreamed and what you noticed. It is kept as a dream, never as something that happened.`,
@@ -2143,7 +2146,8 @@ export class Dreams {
     for (const id of new Set(sources)) {
       if (!shown.has(id)) continue;
       const row = this.store.row(id);
-      if (row === undefined || !this.showable(row) || foldExemption(this.store, row) !== null) continue;
+      // Nor a reader host's own note (option B): never a fold's part, so never carried as one.
+      if (row === undefined || !this.showable(row) || foldExemption(this.store, row) !== null || isReaderHostRow(row)) continue;
       parts.push(id);
     }
     if (parts.length < 2) return 0;
@@ -2206,6 +2210,8 @@ export class Dreams {
         const rs = rows as MemoryRow[];
         const which = (pred: (r: MemoryRow) => boolean): string => rs.filter(pred).map((r) => r.id).join(", ");
         if (rs.some((r) => r.promoted_identity === 1)) return { action, ok: false, reason: "core-is-not-merged", detail: `${which((r) => r.promoted_identity === 1)} is core; a dream does not rewrite the core.` };
+        // A READER HOST'S OWN NOTE IS NEVER MERGED (option B, 2026-11-10, `reader-note.ts`): another model's words, not mine.
+        if (rs.some((r) => isReaderHostRow(r))) return { action, ok: false, reason: "reader-self-note", detail: `${which((r) => isReaderHostRow(r))} was written by another model, read from another host; a dream does not merge it.` };
         if (rs.some((r) => r.source === "dreamed")) return { action, ok: false, reason: "dreamed-rises-only-awake", detail: `${which((r) => r.source === "dreamed")} was dreamed; a dream does not build on its own words.` };
         // A DATED memory is a reminder that fires on its date (`prospective/`);
         // the merged memory would carry no date, and the reminder would go
@@ -2402,6 +2408,10 @@ export class Dreams {
         if (isFold && sources.length < 2) return { action, ok: false, reason: "fold-takes-two-or-more", detail: `sources named ${String(sources.length)}; a fold says what two or more memories add up to.` };
         const sourceRows = sources.map(live);
         if (sourceRows.some((r) => r === null)) return { action, ok: false, reason: "not-shown-or-gone", detail: this.notLive(sources.filter((_, i) => sourceRows[i] === null), shown) };
+        // NOR A GIST'S OR A FOLD'S SOURCE (option B, 2026-11-10): another model's note is never what my pattern is drawn from.
+        if (sourceRows.some((r) => isReaderHostRow(r))) {
+          return { action, ok: false, reason: "reader-self-note", detail: `${sources.filter((_, i) => isReaderHostRow(sourceRows[i])).join(", ")} was written by another model, read from another host; it is never a gist's or a fold's source.` };
+        }
         const words = this.words(change.text, dream);
         if (!words.ok) return { action, ok: false, reason: words.reason, detail: `text: ${words.detail}` };
         const kind: Kind = (KINDS as readonly string[]).includes(String(change.kind)) ? (change.kind as Kind) : "fact";
@@ -2473,8 +2483,8 @@ export class Dreams {
         const linkedSources = ties.landed.map((p) => (p.a === id ? p.b : p.a));
         // THE FOLD HOLDS OVER EACH PART, THROUGH THE ONE DOOR (2026-10-11,
         // Group 3 part B; item 15, D6): a plain `changed`, source `fold` — the
-        // part fades x0.5 (`CHANGED_FADE`), stays live and is labelled earlier
-        // under the fold, which stands for it in ambient recall and folds it
+        // part fades x0.5 (`CHANGED_FADE`), stays live and is labelled folded
+        // into the fold (2026-11-14: "earlier" read as replaced; `foldedOver`), which stands for it in ambient recall and folds it
         // in deliberate recall; and it joins the fold's slot, so its settled
         // uses count toward the fold's recurrence. Its open questions stay
         // open (`closeFlags: false`): a fold answers none of them. EXEMPT, kept
@@ -2628,7 +2638,8 @@ export class Dreams {
         const sources = [...new Set(Array.isArray(change.sources) ? change.sources : [])];
         const lived = sources.filter((s) => {
           const r = live(s);
-          return r !== null && r.source !== "dreamed" && r.source !== "reflection";
+          // Nor a reader host's note about itself (CX2, `reader-note.ts`).
+          return r !== null && r.source !== "dreamed" && r.source !== "reflection" && !isReaderHostRow(r);
         });
         if (lived.length === 0) return { action, ok: false, reason: "needs-a-lived-source", detail: "sources are the lived memories it was shown that the belief rests on (not a dream's words)." };
         const notes: string[] = [];
@@ -2643,6 +2654,11 @@ export class Dreams {
         // Already core: nothing to nominate, and nothing wrong in asking
         // (2026-09-28: was refused `already-core`).
         if (row.promoted_identity === 1) return { action, ok: true, reason: "already-core", id: row.id, note: `${row.id} is already core; nothing was recorded.` };
+        // A READER HOST'S NOTE ABOUT ITSELF IS NEVER A CORE CANDIDATE (CX2,
+        // `reader-note.ts`): another model wrote it about that model.
+        if (isReaderHostRow(row)) {
+          return { action, ok: false, reason: "reader-self-note", detail: `${row.id} is a note another model wrote about itself (or about itself and the owner), read from another host; it is never core.` };
+        }
         // A NOMINATION IS THE DREAM'S SUGGESTION of what a memory is about (v9):
         // a dream cannot set the mark — only an awake model that read it can —
         // so it may nominate an unmarked memory, and the reflection decides.
@@ -3462,7 +3478,10 @@ export class Dreams {
       if (!since && (read ?? 0) >= entries.length && left.length === 0) continue;
       const fresh: ChapterEntry[] = [];
       let earlier = 0;
+      // A reader host's chapter is not my journal (option B): never fresh for a dream.
+      const readers = readerChapters(row.meta);
       for (const e of entries) {
+        if (e.chapter !== null && readers.has(e.chapter)) continue;
         const old =
           read !== undefined
             ? e.index < read && !left.includes(e.index)
@@ -3519,9 +3538,11 @@ export class Dreams {
     // SETTLED OVER (2026-10-11): marked, not left out — the dream may still
     // link or feel it, and the mark keeps it from gisting the old rule as now.
     const head = headOf(this.store, row.id);
+    const reader = readerWrittenLine(row);
     return {
       id: row.id,
-      ...(head === null ? {} : { standing: earlierMark(head) }),
+      ...(head === null ? {} : { standing: earlierMark(head, foldedOver(this.store, row.id, head)) }),
+      ...(reader === null ? {} : { reader }),
       kind: row.kind,
       why,
       fidelity: placed.fidelity === "id" ? "line" : placed.fidelity,
@@ -4047,6 +4068,7 @@ export function leanDreamItem(item: DreamItem | string, aliases: AliasMap, year:
   f.push(`d${String(item.day)} ${leanDate(item.learned, year)}${item.lived === undefined ? "" : ` lived ${leanDate(item.lived, year)}`}`);
   if (item.feeling !== null || item.felt > 0) f.push(`${item.feeling ?? "felt"} ${leanNumber(item.felt)}`);
   if (item.core) f.push("core");
+  if (item.reader !== undefined) f.push(item.reader);
   if (item.standing !== undefined) f.push(aliases.inText(item.standing).replace(/^earlier \(now (.+)\)$/, "earlier, now $1"));
   const tail = item.fidelity === "whole" ? "" : item.fidelity === "excerpt" ? ` (excerpt of ${String(item.chars)})` : ` (${String(item.chars)})`;
   return `${f.join(" · ")} · ${item.text}${tail}`;

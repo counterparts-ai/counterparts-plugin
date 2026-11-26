@@ -58,10 +58,10 @@ import { readSentinel, settledOver } from "./self/index.js";
 import { WAKE_SHAPE_LIMITS as SHAPE } from "./self/tunables.js";
 import type { WakeDelivery, WakeResult } from "./self/index.js";
 import { craftSince, isWorkMemory, projectFolder, threadPlace, type WorkRule } from "./self/work.js";
-import { addDays, ageWords, daysBetween, isDay, localDate, localStamp, monthDay, stampDay, startOfLocalDay } from "./time.js";
+import { addDays, ageWords, daySpan, daysBetween, isDay, localDate, localStamp, monthDay, stampDay, startOfLocalDay } from "./time.js";
 import { settlesWhenOf } from "./types.js";
 import { lastNightCloses, OPEN_CLOSE_TUNABLES } from "./open-close.js";
-import { PLAIN_OTHER_NAMED, PLAIN_OTHER_TITLE_CHARS } from "./prospective/index.js";
+import { PLAIN_OTHER_NAMED, PLAIN_OTHER_TITLE_CHARS, owedOf } from "./prospective/index.js";
 import type { Kind } from "./types.js";
 import type { MemoryRow } from "./store/index.js";
 import { TOLD_SOURCE, isTold } from "./told.js";
@@ -70,7 +70,7 @@ import { happenedAlready, lastNightAt, sinceLastNight } from "./counterpart-wake
 import { SET_DOWN_HANDLE, SET_DOWN_TOLD_KEY, contentWords, lineOnPage, nightSetDowns, preparePage } from "./self/set-down.js";
 import type { PreparedPage } from "./self/set-down.js";
 import type { NewsItem } from "./counterpart-wake-news.js";
-import { NO_TERMS, noteRaised, ownerParked, raiseRecord, raisesAt, sharedWeight, termsOf, touches, waitState, weighMany } from "./owner-waits.js";
+import { NO_TERMS, laneHeld, noteRaised, ownerParked, raiseRecord, raisesAt, sharedWeight, termsOf, touches, waitState, weighMany } from "./owner-waits.js";
 import type { TermWeights } from "./owner-waits.js";
 import { hashText } from "./store/prose.js";
 
@@ -112,6 +112,8 @@ interface Sec {
   readonly floor?: number;
   /** The item waiting on the owner this section said (SO1 step 4), recorded as raised once the wake is delivered. */
   readonly owed?: Owed;
+  /** The memory ids the folder's handoff lines shown name (B2), kept out of Still open only. */
+  readonly named?: readonly string[];
 }
 type Budgets = Record<SectionKey, number>;
 
@@ -125,14 +127,9 @@ export interface ShapedWake {
   readonly page: string | null;
 }
 
-/** Sentence ends, as handoff/ reads them. */
-const END = /[.!?](?=\s|$)/g;
-
-function firstSentence(s: string): string {
-  END.lastIndex = 0;
-  const m = END.exec(s);
-  return m === null ? s : s.slice(0, m.index + 1);
-}
+/** The splitter lives in `time.ts` (2026-11-17), beside the dated-sentence pick that reads the same sentences. */
+import { datedSentence, firstSentence } from "./time.js";
+export { firstSentence };
 
 const plural = (n: number, w: string): string => `${String(n)} ${w}${n === 1 ? "" : "s"}`;
 const norm = (s: string): string => s.trim().replace(/\/+$/, "");
@@ -142,7 +139,22 @@ export function titleOfRow(row: Pick<MemoryRow, "title" | "body">): string {
   const t = (row.title ?? "").trim();
   if (t.length > 0) return flatten(t);
   const first = flatten(row.body.split("\n").find((l) => l.trim().length > 0) ?? "");
-  const sentence = firstSentence(first);
+  return untitledLine(firstSentence(first));
+}
+
+/**
+ * A DATED ROW'S LINE IN "COMING UP" (2026-11-17, the living journal's Tomás
+ * memory): `titleOfRow`, unless its lead (title, else first sentence) names
+ * another day and a later sentence names its own: then that sentence, cut to
+ * about a title's length (`time.ts#datedSentence`, which a host calls for its
+ * own frame). A repeat keeps its lead.
+ */
+export function datedTitleOfRow(row: Pick<MemoryRow, "title" | "body">, due: string | null | undefined, recurring?: string | null): string {
+  return datedSentence(row.body, due, row.title, { recurring }) ?? titleOfRow(row);
+}
+
+/** A sentence as an untitled row's line: whole when it fits, else cut at a word's end with "…". */
+function untitledLine(sentence: string): string {
   if (byteLength(sentence) <= SHAPE.UNTITLED_BYTES) return sentence;
   const start = [...sentence].slice(0, SHAPE.UNTITLED_CHARS).join("");
   // At a word's end where it has words; text with no spaces has no such place.
@@ -167,6 +179,13 @@ export interface Cue {
   readonly today: boolean;
   readonly past: boolean;
   readonly plain: boolean;
+  /**
+   * SOMEONE OWES IT (2026-11-18): planned or asked, unresolved or with a
+   * settles-when, a plain reminder, or a repeat. Only an owed item past its
+   * date is "overdue"; a dated fact nobody owes is said as what it was
+   * ("Was Nov 12"), never counted overdue. Wording and rank only: both are listed.
+   */
+  readonly owed: boolean;
   /** This reader's (this folder or personal), or another folder's that may be named. */
   readonly mine: boolean;
   /** The other folder it was written in, when not `mine`. */
@@ -182,8 +201,16 @@ function readerFolders(cp: Counterpart, here: WakeHere | undefined): Set<string>
   return new Set(cp["threadReader"](here?.scope, here?.exportsFrom).folders.map(projectFolder).filter((f) => f.length > 0));
 }
 
-/** This reader's horizon, in the horizon's order, closed folders out (brief item 2: the night's fence, at a session start too). */
-export function readCues(cp: Counterpart, at: string, here: WakeHere | undefined): Cue[] {
+/**
+ * This reader's horizon, in the horizon's order, closed folders out (brief item 2: the night's fence, at a session start too).
+ *
+ * `includeTold` (2026-11-18): the plain reminders the lane left out as told
+ * (`horizonFor`'s `toldItems`) come after, through the same fences. Off for the
+ * wake, which doesn't say a told one again (2026-09-29); on for the deliberate
+ * lookups (`Counterpart#comingUp`, the still-open door's dated list), where a
+ * told one past its day is still owed, so overdue, until someone closes it.
+ */
+export function readCues(cp: Counterpart, at: string, here: WakeHere | undefined, opts: { readonly includeTold?: boolean } = {}): Cue[] {
   const store = cp.store;
   const day = store.livedDay();
   const asked = horizonFor(cp.prospective, at, day, { readToday: READ_TODAY_AT_START });
@@ -192,7 +219,7 @@ export function readCues(cp: Counterpart, at: string, here: WakeHere | undefined
   const rule = { craftTravels: cp.self.tunables.PROJECTS_TRAVEL, craftSince: craftSince(store) };
   const seen = new Set<string>();
   const out: Cue[] = [];
-  for (const h of [...asked.items, ...asked.moreItems] as HorizonLine[]) {
+  for (const h of [...asked.items, ...asked.moreItems, ...(opts.includeTold === true ? asked.toldItems : [])] as HorizonLine[]) {
     if (seen.has(h.id) || settled.has(h.id)) continue;
     seen.add(h.id);
     const row = store.row(h.id);
@@ -221,10 +248,12 @@ export function readCues(cp: Counterpart, at: string, here: WakeHere | undefined
     const past = !today && h.plainDue !== true && (h.past === true || (isDay(due) && due < at));
     out.push({
       id: h.id,
-      title: titleOfRow(row),
+      // The sentence that names its date, not a first sentence about something else (2026-11-17).
+      title: datedTitleOfRow(row, due === "" ? null : due, h.every ?? null),
       // A fold's last `Names:` line (#697) is for recall by id, not a list of bare ids here.
       body: flatten(row.body.replace(/\n+Names: [^\n]*\s*$/, "")),
       settles: settlesOf(row),
+      owed: owedOf(row, h.every !== undefined),
       due: due === "" ? null : due,
       every: h.every ?? null,
       today: today || h.plainDue === true,
@@ -444,7 +473,9 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
   // The handoffs in the order the wake tells them (WK3): a stale wait on the
   // owner sinks, and a week-old one nothing refers to isn't listed.
   const sunkIds = new Set<string>();
-  const hs: readonly Handoff[] = scope.length === 0 ? [] : safe(() => handoffsTold(cp, cp.handoffs.readAll(scope), hereFolders, now, reader, sunkIds), []);
+  // A host with no use for handoffs (`WakeHere.withoutHandoffs`) reads none.
+  const noHandoffs = here?.withoutHandoffs === true;
+  const hs: readonly Handoff[] = scope.length === 0 || noHandoffs ? [] : safe(() => handoffsTold(cp, cp.handoffs.readAll(scope), hereFolders, now, reader, sunkIds), []);
   const newest = hs[0];
   const newestAt = newest === undefined ? null : safe(() => cp.handoffs.writtenAt(newest), null);
   const chaptersHere: readonly ChapterHere[] = scope.length === 0 ? [] : safe(() => cp.chaptersHereFor(scope, null, cp["chaptersInWindow"](day)).map((f) => f.chapter), []);
@@ -501,6 +532,7 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
   const later = scope.length === 0 ? null : safe(() => sinceHere(cp, scope, since, { handoffSession: newest?.session ?? null, handoffAt: newestAt, reader, lead: lead5, chapters: chaptersHere, skip: cueIds, folders: hereFolders, closing: sunkClosing }), null);
   const sinceAged = (later?.items ?? []).map((s) => ({ ...s, age: ageOf(s.chapter ? s.at : Math.min(s.at, factAt(s.id))) }));
   const open = safe(() => cp.self.stillOpen(day, cp["threadReader"](here?.scope, here?.exportsFrom), ownerParked(store, day)), { items: [], parked: 0 });
+  const lane = safe(() => laneHeld(store, day), (_id: string) => null as "waiting" | "parked" | null);
   const folders = ourFolders;
   const rule = { craftTravels: cp.self.tunables.PROJECTS_TRAVEL, craftSince: craftSince(store) };
   const openRows = open.items
@@ -575,6 +607,8 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
 
   // ── the sections ──
   const spareOn = new Set<SectionKey>();
+  // What the handoff lines this compose shows name (B2): read by Still open alone.
+  let handoffNamed: ReadonlySet<string> = new Set();
   const blockOf = (lines: readonly string[]): string => (lines.length === 0 ? "" : `${lines.join("\n")}\n\n`);
 
   // "Since the last night" (WF1): titles only, with their ages; no door, since
@@ -582,7 +616,19 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
   const newsSec = (b: number, claim: ReadonlySet<string>): Sec => {
     const list = news.items.filter((n) => !claim.has(n.id));
     if (list.length === 0) return { text: "", ids: [], items: 0 };
-    const render = (k: number): string[] => [news.night ? "Since the last night:" : "Since yesterday:", ...aged(list.slice(0, k).map((n) => ({ text: `- ${n.title}`, age: ageOf(n.at) })))];
+    // ANOTHER FOLDER'S LINE SAYS WHICH (B4, 2026-11-26): "- title (distribution, 11 min)";
+    // the age left off when the line before has the same one, as `aged` does.
+    const among = [scope, ...list.flatMap((n) => (n.folder === null ? [] : [n.folder]))];
+    const lineOf = (n: NewsItem, i: number, shown: readonly NewsItem[]): string => {
+      const age = ageOf(n.at);
+      const before = i > 0 ? shown[i - 1] : undefined;
+      const parts = [...(n.folder === null ? [] : [placeWords(n.folder, among)]), ...(before !== undefined && ageOf(before.at) === age ? [] : [age])];
+      return `- ${n.title}${parts.length === 0 ? "" : ` (${parts.join(", ")})`}`;
+    };
+    const render = (k: number): string[] => {
+      const shown = list.slice(0, k);
+      return [news.night ? "Since the last night:" : "Since yesterday:", ...shown.map((n, i) => lineOf(n, i, shown))];
+    };
     let k = list.length;
     while (k > 0 && byteLength(blockOf(render(k))) > b) k -= 1;
     if (k === 0) return { text: "", ids: [], items: 0 };
@@ -594,14 +640,18 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
     const leadLines = spareOn.has("folder") ? SHAPE.LEAD_LINES_SPARE : SHAPE.LEAD_LINES;
     const leadBytes = spareOn.has("folder") ? SHAPE.LEAD_BYTES_SPARE : SHAPE.LEAD_BYTES;
     const sinceLines = sinceAged.filter((s) => !claim.has(s.id));
-    const tail = here?.sessions === undefined ? null : openHereLine(liveHere, at, zone);
+    const tail = here?.sessions === undefined || noHandoffs ? null : openHereLine(liveHere, at, zone);
     // A sunk handoff said as Still open's ask isn't also its pointer line here (SO1 step 4: shown once).
     const olderPick = pickOlder(owed?.kind === "handoff" ? hs.filter((h) => h.id !== owed.id) : hs);
-    const build = (n: { lead: number; since: number; older: number; said: boolean }): { lines: string[]; leadBytes: number } => {
+    const build = (n: { lead: number; since: number; older: number; said: boolean }): { lines: string[]; leadBytes: number; named: string[] } => {
       const out = ["Where this folder stands:"];
       let leadSize = 0;
+      // The memory ids the handoff lines shown name (B2); a stepped-down pointer names none.
+      const named: string[] = [];
       let stepped: string | null = null;
-      if (newest === undefined) out.push("No handoff here. Leave one with session_end's handoff field when you stop.");
+      if (newest === undefined) {
+        if (!noHandoffs) out.push("No handoff here. Leave one with session_end's handoff field when you stop.");
+      }
       else if (stepDown) {
         const seat = seatOf(newest.body) ?? `session ${shortSession(newest.session)}`;
         stepped = `Last handoff, ${seat}, ${monthDay(newest.writtenOn)} (${ageOf(newestAt ?? startOfLocalDay(newest.writtenOn, zone))} old; ${plural(sinceSessions, "session")} here since${amongWords}): recall ${newest.id}`;
@@ -614,6 +664,7 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
         const delta = written !== null && installed !== null && versionOlder(written, installed) ? `; ${written} then, ${installed} now` : "";
         const head = `Handoff, ${seat}, ${when} (${ageOf(newestAt ?? startOfLocalDay(newest.writtenOn, zone))} old${delta}${amongWords}). ${lead.cut ? "whole: " : ""}recall ${newest.id}`;
         out.push(head, ...lead.lines.map((l) => `  ${l}`));
+        for (const l of lead.lines) named.push(...(l.match(MEMORY_ID) ?? []));
         leadSize = byteLength(`${head}\n`) + lead.lines.reduce((x, l) => x + byteLength(`  ${l}\n`), 0);
       }
       if (sinceLines.length > 0 && n.since > 0) {
@@ -646,11 +697,15 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
       const rest = hs.length - 1;
       if (rest > 0) {
         out.push(`Older handoffs: ${String(rest)}; recall "${HANDOFFS_HANDLE}"`);
-        for (const o of olderPick.slice(0, n.older)) out.push(`- ${o.seat}: ${firstRealSentence(o.h.body)} (${monthDay(o.h.writtenOn)}; ${o.h.id})`);
+        for (const o of olderPick.slice(0, n.older)) {
+          const first = firstRealSentence(o.h.body);
+          out.push(`- ${o.seat}: ${first} (${monthDay(o.h.writtenOn)}; ${o.h.id})`);
+          named.push(...(first.match(MEMORY_ID) ?? []));
+        }
       }
       if (tail !== null) out.push(tail);
       if (n.said && said !== null) out.push(said.line);
-      return { lines: out, leadBytes: leadSize };
+      return { lines: out, leadBytes: leadSize, named };
     };
     const most = newest === undefined || stepDown ? 1 : Math.max(1, leadOf(newest.body, leadLines, leadBytes).lines.length);
     const n = { lead: most, since: Math.min(SHAPE.SINCE_SHOWN, sinceLines.length), older: Math.min(SHAPE.OLDER_SHOWN, olderPick.length), said: said !== null };
@@ -661,6 +716,8 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
     while (size() > b && n.lead > 1) n.lead -= 1;
     if (size() > b && n.since > 0) n.since = 0;
     const lines = build(n);
+    // Nothing under the head (a host with no handoffs, nothing since): no section.
+    if (lines.lines.length <= 1) return { text: "", ids: [], items: 0 };
     const text = blockOf(lines.lines);
     if (byteLength(text) > b) return { text: "", ids: [], items: 0 };
     const shownOlder = olderPick.slice(0, n.older);
@@ -671,6 +728,7 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
       handoffs: [...(newest === undefined ? [] : [{ h: newest, bytes: lines.leadBytes }]), ...shownOlder.map((o) => ({ h: o.h, bytes: byteLength(firstRealSentence(o.h.body)) }))],
       ...(said === null ? {} : { saidBytes: n.said ? said.bytes : 0 }),
       chapters: sinceLines.slice(0, n.since).filter((s) => s.chapter).length,
+      named: [...new Set(lines.named)],
     };
   };
 
@@ -710,21 +768,43 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
     const again = ranked.filter((c) => retold.has(c.id));
     const folded = live.filter((c) => shownEarlier.has(c.id)).length;
     const rest = ranked.filter((c) => !c.plain);
-    const overdue = live.filter((c) => c.past && c.mine).sort((x, y) => String(y.due).localeCompare(String(x.due)));
+    // Overdue by the day it became overdue: a range by its last day (2026-11-16).
+    const lastDue = (c: Cue): string => (c.due === null ? "null" : (daySpan(c.due)?.last ?? c.due));
+    const overdue = live.filter((c) => c.past && c.mine && c.owed).sort((x, y) => lastDue(y).localeCompare(lastDue(x)));
+    // PAST, AND NOBODY OWES IT (2026-11-18): a dated fact whose day went by.
+    // Listed after the overdue in the same slots, as what it was ("Was Nov 12"),
+    // and behind the door it is one more here, never overdue.
+    const passed = live.filter((c) => c.past && c.mine && !c.owed).sort((x, y) => lastDue(y).localeCompare(lastDue(x)));
     const laterAll = live.filter((c) => !c.today && !c.past && c.mine).sort((x, y) => String(x.due ?? UNDATED_LAST).localeCompare(String(y.due ?? UNDATED_LAST)));
     const other = live.filter((c) => !saysHere(c));
     const laterCap = spareOn.has("coming") ? SHAPE.LATER_SHOWN_SPARE : SHAPE.LATER_SHOWN;
     const settlesWords = (c: Cue): string => (c.settles === null ? "" : ` · settles when ${flatten(c.settles)}`);
-    const dueLine = (c: Cue): string => `- Due today · ${c.plain ? c.body : c.title}${settlesWords(c)} [${c.id}]`;
+    // A RANGE (2026-11-16) says its span: due today on each of its days,
+    // overdue counted from its last, and later by both ends.
+    // A day is its own one-day span, and only a span of two days or more says both ends.
+    const spanOf = (c: Cue): { first: string; last: string } | null => (c.due === null ? null : daySpan(c.due));
+    const spanWords = (s: { first: string; last: string }): string => (s.first === s.last ? monthDay(s.first) : `${monthDay(s.first)}–${monthDay(s.last)}`);
+    const dueSpan = (c: Cue): string => {
+      const s = spanOf(c);
+      return s === null || s.first === s.last ? "" : ` (${spanWords(s)})`;
+    };
+    const dueLine = (c: Cue): string => `- Due today${dueSpan(c)} · ${c.plain ? c.body : c.title}${settlesWords(c)} [${c.id}]`;
     // Told in another session today: its title, not its whole body again (WK3).
-    const againLine = (c: Cue): string => `- Due today · ${c.title}${settlesWords(c)} [${c.id}]`;
-    const overdueLine = (c: Cue): string => `- ${c.due === null ? "Overdue" : `${plural(Math.max(1, daysBetween(c.due, at)), "day")} overdue`} · ${c.title} [${c.id}]`;
-    const laterLine = (c: Cue): string => `- ${c.due === null ? "Soon" : monthDay(c.due)}${c.every === null ? "" : ` (${c.every})`} · ${c.title} [${c.id}]`;
+    const againLine = (c: Cue): string => `- Due today${dueSpan(c)} · ${c.title}${settlesWords(c)} [${c.id}]`;
+    const overdueLine = (c: Cue): string => `- ${c.due === null ? "Overdue" : `${plural(Math.max(1, daysBetween(spanOf(c)?.last ?? c.due, at)), "day")} overdue`} · ${c.title} [${c.id}]`;
+    const laterWhen = (c: Cue): string => {
+      const s = spanOf(c);
+      return c.due === null ? "Soon" : s === null ? monthDay(c.due) : spanWords(s);
+    };
+    const laterLine = (c: Cue): string => `- ${laterWhen(c)}${c.every === null ? "" : ` (${c.every})`} · ${c.title} [${c.id}]`;
+    const passedLine = (c: Cue): string => `- ${c.due === null ? "Passed" : `Was ${laterWhen(c)}`} · ${c.title} [${c.id}]`;
+    const overdueShown = overdue.slice(0, SHAPE.OVERDUE_SHOWN);
     const order: { c: Cue; line: string }[] = [
       ...plain.map((c) => ({ c, line: dueLine(c) })),
       ...again.slice(0, SHAPE.RETOLD_SHOWN).map((c) => ({ c, line: againLine(c) })),
       ...rest.slice(0, SHAPE.DUE_TODAY_SHOWN).map((c) => ({ c, line: dueLine(c) })),
-      ...overdue.slice(0, SHAPE.OVERDUE_SHOWN).map((c) => ({ c, line: overdueLine(c) })),
+      ...overdueShown.map((c) => ({ c, line: overdueLine(c) })),
+      ...passed.slice(0, SHAPE.OVERDUE_SHOWN - overdueShown.length).map((c) => ({ c, line: passedLine(c) })),
       ...laterAll.slice(0, laterCap).map((c) => ({ c, line: laterLine(c) })),
     ];
     // OTHER FOLDERS' PLAIN REMINDERS DUE TODAY BY NAME (SO1 step 3 fix round): at
@@ -735,8 +815,13 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
     const namedParts = otherPlain.length === 0 ? [] : [...otherPlain.slice(0, PLAIN_OTHER_NAMED).map((c) => `${c.folder === null ? "elsewhere" : placeWords(c.folder, among)}: ${short(flatten(c.title))}`), ...(otherPlain.length > PLAIN_OTHER_NAMED ? [`and ${String(otherPlain.length - PLAIN_OTHER_NAMED)} more`] : [])];
     const namedOther = namedParts.join("; ");
     // Overdue is said in other folders' count too (WK3): a count, never their lines (SO1 step 3).
-    const oldestOf = (cs: readonly Cue[]): string | null => cs.reduce<string | null>((o, c) => (c.due !== null && isDay(c.due) && (o === null || c.due < o) ? c.due : o), null);
-    const otherLate = other.filter((c) => c.past);
+    // A range is overdue from its last day (2026-11-16): the date it is oldest by.
+    const oldestOf = (cs: readonly Cue[]): string | null =>
+      cs.reduce<string | null>((o, c) => {
+        const d = spanOf(c)?.last ?? c.due;
+        return d !== null && isDay(d) && (o === null || d < o) ? d : o;
+      }, null);
+    const otherLate = other.filter((c) => c.past && c.owed);
     const otherOldest = oldestOf(otherLate);
     const otherLateWords = otherLate.length === 0 ? "" : `${String(otherLate.length)} overdue${otherOldest === null ? "" : `, oldest ${monthDay(otherOldest)}`}`;
     const otherWords = (named: boolean): string => {
@@ -751,7 +836,7 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
       const lateHidden = overdue.filter((c) => !ids.has(c.id));
       const oldest = oldestOf(lateHidden);
       const lateWords = lateHidden.length === 0 ? "" : `${String(lateHidden.length)}${lateHidden.length < overdue.length ? " more" : ""} overdue${oldest === null || terse ? "" : ` (oldest ${monthDay(oldest)})`}`;
-      const hereMore = laterAll.filter((c) => !ids.has(c.id)).length;
+      const hereMore = [...passed, ...laterAll].filter((c) => !ids.has(c.id)).length;
       const more = [hiddenToday > 0 ? `${String(hiddenToday)} more due today` : "", lateWords, hereMore > 0 ? `${String(hereMore)} more here` : "", other.length > 0 ? (terse ? `${String(other.length)} in other folders` : otherWords(named)) : ""].filter((x) => x.length > 0).join(", ");
       // The fold is its own clause: "2 due today, shown earlier in this session; 1 more due today; recall …".
       const words = [folded > 0 ? `${String(folded)} due today, shown earlier in this session` : "", more].filter((x) => x.length > 0).join("; ");
@@ -790,7 +875,16 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
   const openSec = (b: number, claim: ReadonlySet<string>): Sec => {
     const cap = spareOn.has("open") ? SHAPE.OPEN_SHOWN_SPARE : SHAPE.OPEN_SHOWN;
     // What waits on the owner is said once, as `owed`, or not at all (SO1 step 4).
-    const carried = openRows.filter((x) => !claim.has(x.i.id) && !cueIds.has(x.i.id) && x.r?.status !== "asked");
+    // A memory a handoff line shown above names is said there (B2, 2026-11-26): not
+    // a line here and not counted. Only here: the shared claim set is untouched,
+    // so Coming up, the waiting line, Yesterday and Carried forward still may.
+    const all = openRows.filter((x) => !claim.has(x.i.id) && !handoffNamed.has(x.i.id) && !cueIds.has(x.i.id) && x.r?.status !== "asked");
+    // ON THE RAISE SCHEDULE (the putty, 2026-11-13; `owner-waits.ts#laneHeld`):
+    // a line listed on a day is raised, and listed again on its 3/7/14 steps;
+    // between, counted as more open. A dated item or a core memory being
+    // reconsidered keeps its own rule. Parked ones are already out (`ownerParked`).
+    const carried = all.filter((x) => x.i.date !== undefined || x.i.reconsidering === true || lane(x.i.id) === null);
+    const resting = all.length - carried.length;
     // A memory another section said is said; a sunk handoff's pointer line above isn't the ask, so it is still said here.
     const owe = owed !== null && (owed.kind === "handoff" || !claim.has(owed.id)) ? owed : null;
     const oweLines = owe === null ? [] : aged([{ text: owe.text, age: ageOf(owe.at), tail: owe.tail }]);
@@ -800,9 +894,11 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
       tail: `${x.i.reconsidering === true ? " · a core memory being reconsidered" : ""}${x.i.settlesWhen === undefined ? "" : ` · settles when ${flatten(x.i.settlesWhen)}`} [${x.i.id}]`,
     });
     const render = (k: number): string[] => {
-      const more = carried.length - k;
-      const door = more > 0 || open.parked > 0 ? `(${[more > 0 ? `${String(more)} more open` : "", open.parked > 0 ? `${String(open.parked)} parked` : ""].filter((w) => w.length > 0).join(", ")}; recall "still open")` : "";
-      // Nothing open and nothing parked: no section (WF1), not "Nothing open."
+      // THE DOOR IS ONE COUNT (B1, 2026-11-26): what else is open, and no parked
+      // count; recall "still open" lists the parked ones.
+      const more = carried.length - k + resting;
+      const door = more > 0 ? `(${String(more)} more of mine; recall "still open")` : "";
+      // Nothing else open: no section (WF1), not "Nothing open."
       if (k === 0 && door === "" && oweLines.length === 0) return [];
       return ["Still open:", ...oweLines, ...aged(carried.slice(0, k).map(lineOf)), ...(door === "" ? [] : [door])];
     };
@@ -884,10 +980,12 @@ export function shapedDelivery(cp: Counterpart, delivery: WakeDelivery, here: Wa
   const compose = (budgets: Budgets): Record<SectionKey, Sec> => {
     const claim = new Set<string>(cues.filter((c) => c.plain).map((c) => c.id));
     for (const id of self.ids) claim.add(id);
+    handoffNamed = new Set();
     const out = {} as Record<SectionKey, Sec>;
     for (const k of ORDER) {
       const s = fn[k](budgets[k], claim);
       for (const id of s.ids) claim.add(id);
+      if (k === "folder" && s.text.length > 0) handoffNamed = new Set(s.named ?? []);
       out[k] = s;
     }
     return out;

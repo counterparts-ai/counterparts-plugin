@@ -72,7 +72,7 @@ import { chaptersOf } from "../../core/handoff/last-here.js";
 import { UNRESOLVED_META_KEY } from "../../core/mint.js";
 import { softenedFeeling, strength } from "../../core/physics/index.js";
 import type { MemoryPhysics } from "../../core/physics/index.js";
-import { askedNames, earlierMark, feelingTokens, headOf, isFeelingFrameWord, readFeelingAsk, semanticTuning, stampCores } from "../../core/recall/index.js";
+import { askedNames, earlierMark, feelingTokens, foldedOver, headOf, isFeelingFrameWord, readFeelingAsk, semanticTuning, stampCores } from "../../core/recall/index.js";
 import type { FeelingWhose, SemanticSource } from "../../core/recall/index.js";
 import { chapterAddress, chapterAt, chapterTimesOf, findIdentityCore, identityCoreName } from "../../core/self/index.js";
 import type { ChapterTimes } from "../../core/self/index.js";
@@ -81,6 +81,8 @@ import type { FeelingRow, MemoryRow } from "../../core/store/index.js";
 import { calendarOverlaps, daysBetween, isDay, isRecurrence, localDate, occurrenceOnOrAfter, readableRecurrence } from "../../core/time.js";
 import { RECALL_RESULT_CHARS, hasFaded } from "./deliberate.js";
 import { TOLD_SOURCE, isTold } from "../../core/told.js";
+import { readerNoteLine } from "../../core/reader-note.js";
+import { CODEX_HOST, CODEX_HOST_NAME } from "../hosts.js";
 
 // ── the numbers (working defaults, 2026-10-03; tune at the revisit) ──────────
 
@@ -143,6 +145,8 @@ export type MeaningLens =
 export interface MeaningMoment {
   readonly id: string;
   readonly title: string;
+  /** A reader host's own note, labelled (CX2, `core/reader-note.ts`): absent on an ordinary memory. */
+  readonly reader?: string;
   /** `YYYY-MM-DD`, local, when it was written. */
   readonly date: string;
   /**
@@ -952,7 +956,8 @@ function showEntry(
   shown = shown.map((m) => {
     const head = safe(() => headOf(store, m.id), null);
     if (head === null) return m;
-    return { ...m, standing: opts.usable(head) === null ? "earlier (now a later version)" : earlierMark(head) };
+    const folded = safe(() => foldedOver(store, m.id, head), false);
+    return { ...m, standing: earlierMark(opts.usable(head) === null ? "a later version" : head, folded) };
   });
   const ids = [...new Set([...span.map((r) => r.id), ...e.moments.map((h) => h.row.id)])];
   const fs = [...safe(() => store.feelingsOn(ids), new Map<string, (FeelingRow & { birth_day: number })[]>()).values()].flat();
@@ -1296,7 +1301,7 @@ export function renderMeaning(r: MeaningResult): string {
         const sides = [mine.length > 0 ? `${r.whose.self}: ${mine}` : null, theirs.length > 0 ? `${r.whose.owner}: ${theirs}` : null].filter((x) => x !== null);
         out.push(`  feelings — ${sides.join(" | ")}`);
       }
-      for (const m of e.moments) out.push(`  ${m.id}  ${m.standing === undefined ? "" : `${m.standing}: `}${m.title}`);
+      for (const m of e.moments) out.push(`  ${m.id}  ${m.standing === undefined ? "" : `${m.standing}: `}${m.title}${m.reader === undefined ? "" : ` · ${m.reader}`}`);
       if (e.momentCount > e.moments.length) out.push(`  (+${String(e.momentCount - e.moments.length)} more of its moments hold it)`);
     }
   }
@@ -1751,9 +1756,11 @@ function ownerNamesLower(c: Counterpart): string[] {
 }
 
 function momentOf(r: MemoryRow, zone: string | undefined): MeaningMoment {
+  const reader = readerNoteLine(r, (h) => (h === CODEX_HOST ? CODEX_HOST_NAME : h));
   return {
     id: r.id,
     title: clip(oneLine(r.title !== null && r.title.trim().length > 0 ? r.title : firstLine(r.body)), TITLE_CHARS),
+    ...(reader === null ? {} : { reader }),
     date: (r.created_at === null ? null : localDay(r.created_at, zone)) ?? r.learned_on,
   };
 }

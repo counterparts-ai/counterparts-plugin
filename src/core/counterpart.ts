@@ -44,11 +44,12 @@ import { episodeGate } from "./bridge.js";
 import { Dreams, NIGHT_LINE_READ, Reflections, nightLine } from "./dream/index.js";
 import type { NightNames } from "./dream/night-line.js";
 import { meetingDay } from "./onboarding.js";
+import { isReaderHostRow } from "./reader-note.js";
 import type { VectorSource } from "./bridge.js";
 import type { MintResult } from "./mint.js";
 import { isObserver } from "./observer.js";
 import type { Stance } from "./observer.js";
-import { PLAIN_CROSS_AFTER_LIVED_DAYS, Prospective } from "./prospective/index.js";
+import { PLAIN_CROSS_AFTER_LIVED_DAYS, Prospective, recurrenceOf } from "./prospective/index.js";
 
 /** The meta key a day with nothing unsaid to cross is memoised under (`Counterpart#plainCrossing`, round 3 of #780). */
 export const PLAIN_CROSS_NONE_KEY = "prospective.cross.none";
@@ -155,7 +156,7 @@ import type { ChaptersOnDate, TodayChapter } from "./handoff/last-here.js";
 import type { ChapterHere, HereSession, LastHere, LaterHere, MemoryHere, SinceElsewhere, TodayElsewhere } from "./handoff/last-here.js";
 import { LAST_EXCHANGE_HANDLE, LAST_EXCHANGE_LINE_MAX_BYTES, exchangeLikely, lastExchange, quoteOf } from "./handoff/last-exchange.js";
 import type { LastExchange } from "./handoff/last-exchange.js";
-import { addDays, daysBetween, isDay, localDate, localStamp, localStampAfter, startOfLocalDay, yearOf } from "./time.js";
+import { addDays, datedSentence, daySpan, daysBetween, isDay, localDate, localStamp, localStampAfter, startOfLocalDay, yearOf } from "./time.js";
 import type { Recurrence } from "./time.js";
 import { EPISODE_REGROWN_REASON, leftAs } from "./leaving.js";
 import type { LeftAs } from "./leaving.js";
@@ -303,7 +304,7 @@ import * as depositPart from "./counterpart-deposit.js";
 import * as projectsPart from "./counterpart-projects.js";
 import { reviseTold } from "./told.js";
 import type { ToldSurface } from "./told.js";
-import { noteRaised, ownerParked } from "./owner-waits.js";
+import { laneHeld, noteLaneShown, noteRaised, ownerParked } from "./owner-waits.js";
 
 // What moved to the counterpart-*.ts parts, re-exported so every import of this file still resolves.
 export {
@@ -347,6 +348,7 @@ export {
   MCP_PART_EVENT,
   MCP_OVERSIZE_EVENT,
   MCP_SPILLED_EVENT,
+  MCP_WRITE_EVENT,
   ENVELOPE_OVERCAP_EVENT,
   NOTICE_DROPPED_EVENT,
   ENVELOPE_GAVE_WAY_EVENT,
@@ -425,6 +427,9 @@ export type { CoreBelief, CoreBeliefFloors, CoreFromBeliefs } from "./self/measu
 // store its caller has just created, here so a host that makes its own stores
 // (hosted's signup, the harness's week) reaches it through the package entry.
 export { plantTold } from "./told.js";
+/** The sentence that names a dated memory's date (`time.ts`, 2026-11-17): what "Coming up" says it by, for a host's own frame. */
+export { datedSentence, sentenceNamingDate } from "./time.js";
+export type { DatedOptions } from "./time.js";
 /** What counts as a folder's WORK (`self/work.ts`), for a host or the harness measuring folder separation by the product's own rule. */
 export { craftBornDay, craftSince, isWorkMemory } from "./self/work.js";
 export type { ToldSurface } from "./told.js";
@@ -436,6 +441,22 @@ const EVENT_RING = REMEMBER.CONSUMED_LEDGER_MAX;
  * once-per-lived-day gate, or physics' birth-day / own-write / stale-day / already-today —
  * still counts as co-activation for links (2026-09-28, associate NOTES §8).
  */
+/**
+ * A PLAIN REMINDER'S `what` (2026-11-17, after #840): the title, else the first
+ * line, folded — unless that lead names another day and a later sentence names
+ * the reminder's own (`time.ts#datedSentence`, the rule "Coming up" says it by).
+ * The living journal's Tomás memory opened "On 1 Oct … listed Elena's grey 2014
+ * CR-V" and was told on the 16th as the CR-V; the Marisol sentence is what the
+ * day is. A repeat keeps its lead.
+ */
+function plainWhat(doc: Parameters<typeof recurrenceOf>[0] & { readonly title?: string | null; readonly body: string }, eventDate: string): string {
+  const title = doc.title?.trim() ?? "";
+  const line = doc.body.split("\n").map((l) => l.trim()).find((l) => l.length > 0) ?? "";
+  const lead = (title.length > 0 ? title : line).replace(/\s+/g, " ").trim();
+  if (lead.length === 0) return lead;
+  return datedSentence(doc.body, eventDate, title, { recurring: recurrenceOf(doc) }) ?? lead;
+}
+
 /** An unordered pair's key (`rateShown`'s once-per-stretch co-use links). */
 function pairKey(a: string, b: string): string {
   return a < b ? `${a}|${b}` : `${b}|${a}`;
@@ -742,6 +763,11 @@ export class Counterpart {
         return p === null ? null : { version: p.version, by: p.by, revisedOn: p.revisedOn, bytes: p.bytes };
       },
       pageWrites: opts.pageWriterMode !== "off",
+      pageRoom: this.self.tunables.PAGE_ROOM_BYTES,
+      // The host's morning-share setting (2026-11-13, an experiment): absent, on and uncapped.
+      ...(opts.shares === undefined && opts.sharesPerWeek === undefined
+        ? {}
+        : { shares: { mode: opts.shares === "off" ? ("off" as const) : ("on" as const), ...(opts.sharesPerWeek === undefined ? {} : { perWeek: opts.sharesPerWeek }) } }),
       today: () => this.store.today(),
       closed: () => this.nightClosed,
       ownerName: () => this.ownerDisplayName(),
@@ -867,6 +893,7 @@ export class Counterpart {
           budgetBytes: this.reportedBudget,
           lined: shaped.lined,
           threads: shaped.threads,
+          stillOpenShown: shaped.threads,
           ...(shaped.tagged ? { tagged: true } : {}),
           shape: { sections: shaped.sections, page: shaped.page, assembled: true },
         };
@@ -891,6 +918,7 @@ export class Counterpart {
     let threads: readonly string[] = [];
     let tagged = false;
     let assembledHere = false;
+    let openShown: readonly string[] = [];
     this.delivering = delivery !== undefined;
     try {
       this.yesterdayLeftOut = null;
@@ -932,6 +960,8 @@ export class Counterpart {
       lined = assembled?.lined ?? [];
       threads = assembled?.kept.threads ?? [];
       assembledHere = assembled !== null;
+      // What this delivery listed under "Still open" (the putty): the published bundle's when it went as it was.
+      openShown = delivery === undefined || !result.ok ? [] : assembled !== null ? threads : [...threadsShown(this.store)];
       withPointer = delivery === undefined ? result : this.addHandoffPointer(result, here);
       // THE PROJECT LINE (lane E, an experiment): last, in what room is left.
       if (delivery !== undefined) withPointer = this.withProjectLine(withPointer, here);
@@ -972,6 +1002,7 @@ export class Counterpart {
       budgetBytes: this.reportedBudget,
       lined,
       threads,
+      ...(delivery === undefined ? {} : { stillOpenShown: openShown }),
       ...(tagged ? { tagged } : {}),
       ...(delivery === undefined ? {} : { shape: { ...boundaryPart.wakeShape(withPointer.text), assembled: assembledHere } }),
     };
@@ -1072,6 +1103,8 @@ export class Counterpart {
         // "Still open" for this reader (O2): this folder's first, another
         // folder's work left out; a delivery naming no folder fails closed.
         reader: this.threadReader(here?.scope, here?.exportsFrom),
+        // Still open on the raise schedule (the putty, 2026-11-13; `owner-waits.ts#laneHeld`).
+        laneHeld: laneHeld(this.store, day),
       });
       if (out === null) return null;
       this.emit("counterpart.wake.assembled", undefined, {
@@ -1560,7 +1593,8 @@ export class Counterpart {
     let handoffs: StandsHandoff[] = [];
     let plans: PlansSince | null = null;
     try {
-      const hs = this.handoffs.readAll(scope);
+      // A host with no use for handoffs (`WakeHere.withoutHandoffs`) reads none.
+      const hs = here?.withoutHandoffs === true ? [] : this.handoffs.readAll(scope);
       handoffs = hs.map((h, i) => {
         let since: PointerSince | null = null;
         if (i === 0) {
@@ -1676,6 +1710,23 @@ export class Counterpart {
   }
 
   /**
+   * "STILL OPEN"'S LINES, SHOWN (the putty, 2026-11-13): the ids a delivered
+   * wake listed under "Still open" (`WakeOutcome.threads`, either road) are
+   * raised on the item's chain (`owner-waits.ts#noteLaneShown`), so the lane
+   * lists each again only on its 3/7/14 steps, then parks it. The host calls
+   * this for a session's own wake, never a night's. Under observer, nothing.
+   * How many it raised; never throws.
+   */
+  noteStillOpenShown(ids: readonly string[], session: string): number {
+    if (this.observer || session.length === 0 || ids.length === 0) return 0;
+    try {
+      return noteLaneShown(this.store, ids, { day: this.store.livedDay(), session });
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
    * EVERYTHING "STILL OPEN" CARRIES, today (2026-10-25, the O1 builder;
    * `Self#stillOpen`): what the `still open` recall handle lists — the open
    * threads the carry rule keeps (`self/identity.ts#openCarry`) and the core
@@ -1700,24 +1751,29 @@ export class Counterpart {
 
   /**
    * "COMING UP" WHOLE, FOR THIS FOLDER (WK2, 2026-10-30; the `coming up` handle,
-   * the door the shaped wake's count names): what is due today, then overdue,
-   * then later, this folder's and the personal ones; then other folders' the
+   * the door the shaped wake's count names): what is due today, then overdue
+   * (owed), then passed (a dated fact whose day went by, nobody owing it), then later, this folder's and the personal ones; then other folders' the
    * host's setting lets be named. A closed folder's are neither listed nor
    * counted. Each by whole title. Reads only; empty on a store that cannot
    * answer; never throws.
    */
-  comingUp(here?: { scope?: string; exportsFrom?: (scope: string) => boolean }): { today: Cue[]; overdue: Cue[]; later: Cue[]; otherFolders: Cue[] } {
+  comingUp(here?: { scope?: string; exportsFrom?: (scope: string) => boolean }): { today: Cue[]; overdue: Cue[]; passed: Cue[]; later: Cue[]; otherFolders: Cue[] } {
     try {
-      const all = readCues(this, this.store.today(), here);
+      // A told plain reminder past its day is still owed here (2026-11-18): the lookup lists it, the wake doesn't.
+      const all = readCues(this, this.store.today(), here, { includeTold: true });
       const by = (c: Cue): string => c.due ?? UNDATED_LAST;
+      const lastBy = (c: Cue): string => (c.due === null ? UNDATED_LAST : (daySpan(c.due)?.last ?? c.due));
       return {
         today: all.filter((c) => c.today && c.mine),
-        overdue: all.filter((c) => c.past && c.mine).sort((a, b) => by(b).localeCompare(by(a))),
+        // Overdue by the day it became overdue: a range by its last day (2026-11-16).
+        // Only what someone owes is overdue (`Cue#owed`, 2026-11-18); a dated fact whose day went by is `passed`, in the same order.
+        overdue: all.filter((c) => c.past && c.mine && c.owed).sort((a, b) => lastBy(b).localeCompare(lastBy(a))),
+        passed: all.filter((c) => c.past && c.mine && !c.owed).sort((a, b) => lastBy(b).localeCompare(lastBy(a))),
         later: all.filter((c) => !c.today && !c.past && c.mine).sort((a, b) => by(a).localeCompare(by(b))),
         otherFolders: all.filter((c) => !c.mine),
       };
     } catch {
-      return { today: [], overdue: [], later: [], otherFolders: [] };
+      return { today: [], overdue: [], passed: [], later: [], otherFolders: [] };
     }
   }
 
@@ -1771,10 +1827,11 @@ export class Counterpart {
       const at = this.store.today();
       const day = this.store.livedDay();
       const asked = horizonFor(this.prospective, at, day, { readToday: READ_TODAY_AT_START });
-      const list = this.self.comingUpList([...asked.items, ...asked.moreItems], at, day);
+      // The told ones too (2026-11-18), as the `coming up` door lists them: still owed, so overdue.
+      const list = this.self.comingUpList([...asked.items, ...asked.moreItems, ...asked.toldItems], at, day);
       // With the wake's shape on, this door honours the closed fence as its count does (WK2).
       if (here === undefined || !this.wakeShapeOn()) return list;
-      const open = new Set(readCues(this, at, here).map((c) => c.id));
+      const open = new Set(readCues(this, at, here, { includeTold: true }).map((c) => c.id));
       return list.filter((c) => open.has(c.id));
     } catch {
       return [];
@@ -3444,7 +3501,9 @@ export class Counterpart {
    * one, for a host with no such question.
    *
    * `what` is the memory's title, else the first line of its body, with its
-   * whitespace folded — the handle a person recognizes. How long a line may be
+   * whitespace folded — the handle a person recognizes — unless that lead
+   * names another day and a later sentence names this one's (`plainWhat`,
+   * 2026-11-17). How long a line may be
    * and the sentence around it are the host adapter's to decide. Never throws:
    * any failure is an empty list.
    */
@@ -3468,10 +3527,7 @@ export class Counterpart {
         if (happenedAlready(this.store, due.memoryId, input.at, { open }) !== null) continue;
         let what = "";
         try {
-          const doc = this.store.readProse(due.memoryId);
-          const title = doc.title?.trim() ?? "";
-          const line = doc.body.split("\n").map((l) => l.trim()).find((l) => l.length > 0) ?? "";
-          what = (title.length > 0 ? title : line).replace(/\s+/g, " ").trim();
+          what = plainWhat(this.store.readProse(due.memoryId), due.eventDate);
         } catch {
           continue;
         }
@@ -3590,8 +3646,7 @@ export class Counterpart {
         try {
           const doc = this.store.readProse(due.memoryId);
           title = doc.title?.trim() ?? "";
-          const line = doc.body.split("\n").map((l) => l.trim()).find((l) => l.length > 0) ?? "";
-          what = (title.length > 0 ? title : line).replace(/\s+/g, " ").trim();
+          what = plainWhat(doc, due.eventDate);
           settles = settlesWhenOf(doc.meta) ?? "";
         } catch {
           continue;
@@ -5207,6 +5262,10 @@ export class Counterpart {
       ...(ctx.tags === undefined ? {} : { tags: ctx.tags }),
       ...(ctx.about === undefined ? {} : { about: ctx.about }),
       ...(ctx.night === true ? { night: true } : {}),
+      // A reader host's write (CX2, `reader-note.ts`).
+      ...(ctx.host === undefined ? {} : { host: ctx.host }),
+      ...(ctx.readerSelf === undefined ? {} : { readerSelf: ctx.readerSelf }),
+      ...(ctx.readerMeta === undefined ? {} : { readerMeta: ctx.readerMeta }),
     });
   }
 
@@ -5269,7 +5328,7 @@ export class Counterpart {
      *  `about`: what the session was about, carried to the chapter's summary
      *  (2026-10-01, `self/index.ts#appendChapter`). `summary`: the chapter's
      *  summary memory in the session's words (2026-10-15), gated by `self/`. */
-    opts: { day?: number; title?: string; happenedOn?: string; model?: string; scope?: string; about?: AboutMark; summary?: string } = {},
+    opts: { day?: number; title?: string; happenedOn?: string; model?: string; scope?: string; about?: AboutMark; summary?: string; host?: string } = {},
   ): ChapterResult {
     const verdict = episodeGate()({ text, handles: [], sessionId });
     if (!verdict.ok) {
@@ -5510,6 +5569,14 @@ export class Counterpart {
     if (row === undefined || rowTombstoned(row)) return missing;
     if (row.type !== "memory") return { ok: false, reason: "not-a-memory", detail: `${asked} is a ${row.type}, not a memory; only a memory is marked.` };
     const core = (CORE_ABOUT_MARKS as readonly string[]).includes(mark);
+    // A reader host's note about itself never becomes me or us (CX2, `reader-note.ts`).
+    if (input.by === "self" && (mark === "me" || mark === "us") && isReaderHostRow(row)) {
+      return {
+        ok: false,
+        reason: "reader-self-note",
+        detail: `${id} is a note another model wrote about itself (or about itself and the owner); it is not about me or us (the owner can mark it anything).`,
+      };
+    }
     if (input.by === "self") {
       if (core && (row.source === "dreamed" || row.source === "reflection")) {
         return {
@@ -5645,7 +5712,11 @@ export class Counterpart {
     // WHAT THE NIGHT MAY NOT READ (`fenceNight`) is held back and counted on the run's row.
     const closed = this.nightClosed;
     const asked = opts.omit;
-    const omit = (m: { id: string; protectedRow: boolean }): boolean => closed.has(m.id) || asked?.(m) === true;
+    // Nor A READER HOST'S OWN NOTE (CX2; `us` too since option B, 2026-11-10,
+    // `reader-note.ts`): another model's words about itself, or itself and the
+    // owner, are never the counterpart's page. Counted on the run's row too.
+    const omit = (m: { id: string; protectedRow: boolean }): boolean =>
+      closed.has(m.id) || isReaderHostRow(this.store.row(m.id)) || asked?.(m) === true;
     // DAY'S END READS THE DAY AS TOLD (2026-10-23, `self.DAYS_END_INPUT`, read
     // at use): every chapter of the day by its summary, a line each with its
     // address, in most of the room, and the day's few strongest memories with
@@ -5775,7 +5846,8 @@ export class Counterpart {
    * moved out of the wake into the run: writer, then dream, then reflection,
    * one background agent (the owner's order, 2026-09-28). The claim is the
    * ordinary `asked` row for the night (`about` = yesterday's local calendar
-   * date, `pageWriterNight`), carrying the SESSION and the run — which is what
+   * date, or after empty days the last day lived that no night closed:
+   * `pageWriterNight`), carrying the SESSION and the run — which is what
    * lets the page's door record the writer's `self_page` write `by: "writer"`
    * (`nightClaimFor`). A claim this session already holds is reused (a run
    * started again claims nothing twice).
@@ -5910,7 +5982,7 @@ export class Counterpart {
     const setDownsBack = this.self.setDownsBack(this.self.page()?.body ?? null).filter((t) => !closed.has(t.id) && (t.by_memory === undefined || !closed.has(t.by_memory)));
     return fitNightWriter(
       (budgetBytes) => this.pageWriterInput({ about: input.about, budgetBytes, max: NIGHT_WRITER_MEMORY_MAX, setDownsBack }),
-      (built) => writerInstruction(built, { tool: input.tool, session: input.session, pageInline: true }),
+      (built) => writerInstruction(built, { tool: input.tool, session: input.session, pageInline: true, room: this.self.tunables.PAGE_ROOM_BYTES }),
     );
   }
 
@@ -6256,8 +6328,8 @@ export class Counterpart {
     return depositPart.carryAbout(this, p, sent);
   }
 
-  private carryFacts(p: Proposal, sent: SentFacts | undefined): DepositFacts | null {
-    return depositPart.carryFacts(this, p, sent);
+  private carryFacts(p: Proposal, sent: SentFacts | undefined, targetDated?: boolean): DepositFacts | null {
+    return depositPart.carryFacts(this, p, sent, targetDated);
   }
 
   private closeThread(
@@ -6267,8 +6339,8 @@ export class Counterpart {
     return depositPart.closeThread(this, p, successor);
   }
 
-  private carryReminder(p: Proposal, sentStatus?: MemoryStatus | null): ReminderCarryPlan {
-    return depositPart.carryReminder(this, p, sentStatus);
+  private carryReminder(p: Proposal, sentStatus?: MemoryStatus | null, writerDay?: string | null): ReminderCarryPlan {
+    return depositPart.carryReminder(this, p, sentStatus, writerDay);
   }
 
   private reminderHolder(target: string): string | null {
