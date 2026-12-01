@@ -78,6 +78,7 @@ import {
   readRatings,
   planRatedUse,
   refreshHabituation,
+  refreshHold,
   NO_RATED_USE,
   RATED_SAME_TURN_ROWS,
   isBeliefRow,
@@ -3454,7 +3455,8 @@ export class Counterpart {
     at: string,
   ): void {
     if (arrived.length === 0) return;
-    const shown = new Set<string>([...decision.surfaced, ...decision.footnotes]);
+    // LT3-P's full showings (`lt3p.full`) were shown too.
+    const shown = new Set<string>([...decision.surfaced, ...(decision.lt3p?.full ?? []), ...decision.footnotes]);
     for (const a of arrived) {
       if (!shown.has(a.memoryId)) continue;
       try {
@@ -4475,6 +4477,8 @@ export class Counterpart {
     }
     // The habituation note, rebuilt from the rows this one now belongs to.
     if (recorded) used = { ...used, habituated: refreshHabituation(this.store, day, this.recall.tunables) };
+    // LT3-D (`recall/demote.ts`): its note too, only for an armed session while the arm is live.
+    if (recorded) refreshHold(this.store, sessionId, day, opts.at ?? this.store.today(), this.recall.tunables);
     this.emit("counterpart.rated", sessionId, {
       day,
       sent: entries.length,
@@ -4693,6 +4697,8 @@ export class Counterpart {
     if (!replied) return { shown, unused, shownNotUsed: [], judgedThrough: from };
     for (const [id, rec] of Object.entries(state.surfaced)) {
       if (rec.turn <= from) continue;
+      // LT3-P's full showings are neither loud lines nor footnotes: its own table reads them (review of #887).
+      if (rec.via === "preference") continue;
       const lane = rec.tier === "surfaced" ? "loud" : rec.via === "link" ? "pointers" : "footnotes";
       shown[lane] += 1;
       if (used.has(id)) continue;

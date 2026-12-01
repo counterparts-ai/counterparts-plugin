@@ -56,7 +56,8 @@ import { Store, hashText } from "../store/index.js";
 // The WALKING read — not a `Store` method on purpose (`store/walk-seam.ts`): it
 // skips the archived-read telemetry AND the deny-list, and this module is one of
 // the two files `test/cli.test.ts` allows to import it.
-import { readProseWalking } from "../store/walk-seam.js";
+import { readProseWalking, schemaRowsWalking } from "../store/walk-seam.js";
+import type { SchemaWalkRow } from "../store/walk-seam.js";
 import { rowTombstoned } from "../store/index.js";
 import type { BirthRoute, MemoryRow, PutInput } from "../store/index.js";
 import type { Band, Kind, Salience } from "../types.js";
@@ -304,11 +305,17 @@ export class Schemas {
    * difference is a fact rather than a silence. Nothing prints it yet.
    */
   private load(): void {
+    // Asked BEFORE the scan: a commit that lands during it moves the mark past
+    // this one, so the next `catchUp` looks again rather than calling it seen.
+    const mark = this.store.changeMark();
     const denied = new Set(this.store.deniedIds());
-    for (const id of this.store.list({ type: "schema" })) {
+    // One read of every schema row (`schemaRowsWalking`, L1 cold open): the
+    // ids `schemaIds()` gives, in its order, through `memories_schema`, each
+    // with the columns `take` reads; not `row(id)` per id, whose feelings and
+    // meta subqueries `take` never used.
+    for (const row of schemaRowsWalking(this.store)) {
+      const id = row.id;
       this.walked.add(id);
-      const row = this.store.row(id);
-      if (row === undefined) continue;
       if (denied.has(id)) {
         this.skips.removed += 1;
         continue;
@@ -319,6 +326,7 @@ export class Schemas {
       }
       this.take(id, row);
     }
+    this.caughtUpAt = mark;
   }
 
   /**
@@ -355,15 +363,39 @@ export class Schemas {
     return true;
   }
 
-  /** Every BELIEF this index has not seen yet (`learn` each): a subject's beliefs read whole, across processes. */
+  /**
+   * Every BELIEF this index has not seen yet (`learn` each): a subject's beliefs
+   * read whole, across processes.
+   *
+   * **Not again while nothing changed** (L1 step 1, 2026-12-01): `load` scans
+   * `memories` for schema rows (no index covers `type`) and this one used to,
+   * on the same prompt. `Store.changeMark()` moves when another connection commits
+   * or this one changes a row; while it stands where the last full pass (or
+   * `load`) found it, that pass's answer still holds — this only ever adds
+   * what it had not seen, and nothing here forgets. A mark that cannot be read
+   * is a change. Taken before the scan, so a commit during it is looked at next
+   * time; kept only after the scan finished.
+   *
+   * **And when it does look, only at beliefs** (same day, the step 2 design
+   * check): a schema row with no `birth_route` was only ever put in
+   * `notBeliefs` here, so the rows that HAVE one are the whole of what this can
+   * learn. `Store.bornSchemaIds()` reads them through `memories_birth_route`
+   * (a few dozen rows), in the id order `list` gave.
+   */
   private catchUp(): void {
-    for (const id of this.store.list({ type: "schema" })) {
+    const mark = this.store.changeMark();
+    if (mark !== null && mark === this.caughtUpAt) return;
+    for (const id of this.store.bornSchemaIds()) {
       if (this.meta.has(id) || this.notElements.has(id) || this.notBeliefs.has(id)) continue;
       const row = this.store.row(id);
       if (row === undefined || row.birth_route === null || row.birth_route === undefined) this.notBeliefs.add(id);
       else this.learn(id);
     }
+    this.caughtUpAt = mark;
   }
+
+  /** Where `Store.changeMark()` stood at the last full pass over the schema rows; null: never, or unreadable. */
+  private caughtUpAt: string | null = null;
 
   /** Schema rows that are not elements or cards (the page, a handoff): not read again. */
   private readonly notElements = new Set<string>();
@@ -371,7 +403,7 @@ export class Schemas {
   private readonly notBeliefs = new Set<string>();
 
   /** One schema row into the index, as `load` reads it. */
-  private take(id: string, row: MemoryRow): void {
+  private take(id: string, row: SchemaWalkRow): void {
     const doc = readProseWalking(this.store, id, row);
     const rec = toMetaRecord(doc.meta);
     if (rec === null) return;

@@ -291,6 +291,51 @@ export interface RecallTunables {
    *  about the margin an ordinary footnote clears its bar by. CAL. */
   HABITUATION_BAR_LIFT: number;
 
+  // ── LT3-D: hold back what keeps not helping (an experiment, 2026-12-01) ──
+  // `demote.ts`. Runs only on a store with `"sessionArms": true`, while the
+  // `lt3d-demote` arm is live (`arms.ts`). Revert: `LT3D_HOLD` false (no hold,
+  // nothing logged), or delete the arm, or revert the PR.
+  /** The switch. Off: no turn reads the hold, holds or logs anything. */
+  LT3D_HOLD: boolean;
+  /** How far back, in lived days (today included), a 0-1 footnote rating
+   *  counts toward the sessions. Why 14: habituation's window; at 30 the
+   *  12-01 copy held a third more (225 vs 172 on lived day 71, before the
+   *  exemption) on older evidence. CAL. */
+  LT3D_WINDOW_DAYS: number;
+  /** How far back a 2-3 rating, any lane, clears (so never qualifies) a
+   *  memory. Why 30: what the store keeps of per-turn rows (Mike was told
+   *  "never rated 2-3"); on the 12-01 copy 33 of 174 eligible on day 71 had
+   *  a 2-3 only 15-30 lived days back. */
+  LT3D_CLEAR_DAYS: number;
+  /** Rated (0 or 1, footnotes lane) in at least this many distinct earlier
+   *  sessions. Why 2: the evidence's own cut (concern 10, n=675). */
+  LT3D_MIN_SESSIONS: number;
+  /** THE LAPSE: held only while its newest such rating is younger than this
+   *  many lived days; then it comes back, and a 0-1 rating holds it again, a
+   *  2-3 clears it. Why 7: re-shown, rated-badly memories do not recover with
+   *  time (useful 13% under a day after the last rating, 13% at 1-7 days, 8%
+   *  past 7; LT3 replay), so the lapse is a safety promise, not a data
+   *  optimum: a week is the longest a memory waits for its re-test, about one
+   *  footnote per held memory per week. On the 12-01 copy 7 and 14 held
+   *  nearly the same set (172 vs 180). CAL. */
+  LT3D_HOLD_DAYS: number;
+
+  // ── LT3-P: owner preferences in full when a turn cues them (an experiment, 2026-12-01) ──
+  // `prefs.ts`. Runs only on a store with `"sessionArms": true`, while the
+  // `lt3p-prefs` arm is live (`arms.ts`). Revert: `LT3P_PROMOTE` false (no full
+  // showing, nothing logged), or delete the arm, or revert the PR.
+  /** The switch. Off: no turn picks, shows in full or logs anything. */
+  LT3P_PROMOTE: boolean;
+  /** At most this many preferences in full on one turn, strongest first; the
+   *  rest stay titles (logged `capped`). Why 3: on the 12-01 copy, with the
+   *  narrower pick, 27 of 6,907 turns cued more than 3 and the p90 turn added about 1.4 KB; a cap keeps a
+   *  turn that touches many from becoming a wall of rules. CAL. */
+  LT3P_MAX_PER_TURN: number;
+  /** A preference in full is clipped at this many bytes. Why 1,000: the 12-01
+   *  copy's cued preferences run 455 bytes median, 777 at p90 (max 2,433);
+   *  this keeps nearly all whole. CAL. */
+  LT3P_FULL_BYTES: number;
+
   // ── what stopped a memory, counted (2026-10-25, N1 — observation only) ──
   /**
    * WHAT STOPPED A MEMORY, COUNTED (N1, 2026-10-25): the `recall.decision`
@@ -824,6 +869,18 @@ export const TUNABLES: RecallTunables = {
   HABITUATION_MIN_SESSIONS: 2,
   HABITUATION_CLEAR_SCORE: 2,
   HABITUATION_BAR_LIFT: 0.5,
+
+  // LT3-D, 2026-12-01: an experiment, Mike's store only (`demote.ts`).
+  LT3D_HOLD: true,
+  LT3D_WINDOW_DAYS: 14,
+  LT3D_CLEAR_DAYS: 30,
+  LT3D_MIN_SESSIONS: 2,
+  LT3D_HOLD_DAYS: 7,
+
+  // LT3-P, 2026-12-01: an experiment, Mike's store only (`prefs.ts`).
+  LT3P_PROMOTE: true,
+  LT3P_MAX_PER_TURN: 3,
+  LT3P_FULL_BYTES: 1000,
 
   // N1, 2026-10-25: counted, never judged by.
   STOP_COUNTS: true,

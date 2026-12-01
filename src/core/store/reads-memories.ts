@@ -12,11 +12,12 @@ import {
   CLAIMS_ERA_RECORDED_KEY,
   ERA_WRITTEN_AT_META,
   reachExempt,
+  readIndexesMissing,
 } from "./operational.js";
 import type { MemoryRow, FeelingPeak, VersionRow, TombstoneRow, RemovalRow } from "./operational.js";
 import type { ProseDoc } from "./prose.js";
 import { readNeighbours, allVectors, rankAgainst, NEIGHBOURS_KEPT, writeNeighbours } from "./cache.js";
-import { recurrenceOfRow } from "./shapes.js";
+import { memoryWhere, recurrenceOfRow } from "./shapes.js";
 import type {
   StoredMemory,
   DatedMemory,
@@ -24,6 +25,7 @@ import type {
   RecallRow,
   Tombstone,
   RemovalNote,
+  MemoryFilter,
 } from "./shapes.js";
 import { aboutMarkOf, CORE_ABOUT_MARKS, STATUSES } from "./marks.js";
 import type { MemoryStatus } from "./marks.js";
@@ -260,12 +262,139 @@ export function planCandidates(store: Store, input: {
     .map((r) => r.id);
 }
 
+/**
+ * The SQL `schemaIds` runs (exported so a test can EXPLAIN exactly it). The
+ * type is a LITERAL, so the partial `memories_schema` (`WHERE type = 'schema'`)
+ * matches it whatever the planner does with a bound value; never `INDEXED BY`,
+ * which throws on a store without the index.
+ */
+export const SCHEMA_IDS_SQL = `SELECT id FROM memories WHERE type = 'schema' ORDER BY id`;
+
+/**
+ * Every schema row's id, in id order (L1 step 2, 2026-12-01): the ids
+ * `Schemas` walks at every open, which since the cold-open change it reads
+ * with their columns in one select (`walk-seam.ts#schemaRowsWalking`, the same
+ * ids in this order). The same rows and order as `list({ type: "schema" })`,
+ * through `memories_schema` (~1,200 index entries) rather than the primary
+ * key's walk of every row. A store without the index walks as before.
+ */
+export function schemaIds(store: Store): string[] {
+  return store["ops"].all<{ id: string }>(SCHEMA_IDS_SQL).map((r) => r.id);
+}
+
+/**
+ * Does this store's file have `memories_schema` (L1 cold open, 2026-12-01)?
+ * Read off `sqlite_master` once per `Store` (one open) and kept: an index is
+ * only ever added, by the worker, and a stale answer either way is slower,
+ * never wrong — the hinted SQL and today's give the same rows on any store.
+ * `Store#buildReadIndexes` forgets the answer, so a handle that built it uses it.
+ */
+const schemaIndexOf = new WeakMap<Store, boolean>();
+export function hasSchemaIndex(store: Store): boolean {
+  const known = schemaIndexOf.get(store);
+  if (known !== undefined) return known;
+  const has = !readIndexesMissing(store["ops"]).includes(SCHEMA_INDEX);
+  schemaIndexOf.set(store, has);
+  return has;
+}
+/** After the worker built the read indexes on this handle: ask the file again. */
+export function forgetSchemaIndex(store: Store): void {
+  schemaIndexOf.delete(store);
+}
+const SCHEMA_INDEX = "memories_schema";
+
+/**
+ * THE SQL `Store#list` RUNS (exported so a test can EXPLAIN exactly it; L1
+ * cold open, 2026-12-01). `memoryWhere`'s, except for a list of schema rows
+ * filtered on nothing but `kind` and `archived` on a store that has
+ * `memories_schema`: then `type = 'schema'` is a LITERAL (so the partial index
+ * is provably usable) and `kind` and `archived` carry a unary `+`, which keeps
+ * the planner off `memories_kind` and `memories_birth`. Bound, `list({ type:
+ * "schema", kind: "self", archived: false })` walked every `kind = 'self'` row
+ * (~2,600, most of them memories) through `memories_kind` — 110 ms on a cold
+ * open of a 14k-row store — for 6 ids. Hinted it reads the ~1,200 schema index
+ * entries in id order, no sort. Same rows, same order.
+ *
+ * WITHOUT the index the hinted form is a primary-key walk of every row (297
+ * ms cold against 121 today), so it is gated on the index, and any other
+ * filter key keeps today's SQL (only these shapes were measured). Never
+ * `INDEXED BY`, which throws on a store without the index.
+ */
+export function listSql(filter: MemoryFilter, schemaIndexed: boolean): { sql: string; args: (string | number)[] } {
+  const { type, kind, archived, ...rest } = filter;
+  if (type === "schema" && schemaIndexed && memoryWhere(rest).clause === "") {
+    const where = ["type = 'schema'"];
+    const args: (string | number)[] = [];
+    if (kind) {
+      where.push("+kind = ?");
+      args.push(kind);
+    }
+    if (archived !== undefined) {
+      where.push("+archived = ?");
+      args.push(archived ? 1 : 0);
+    }
+    return { sql: `SELECT id FROM memories WHERE ${where.join(" AND ")} ORDER BY id`, args };
+  }
+  const { clause, args } = memoryWhere(filter);
+  return { sql: `SELECT id FROM memories ${clause} ORDER BY id`, args };
+}
+
+/** The ids a filter names, in id order (`Store#list`). */
+export function list(store: Store, filter: MemoryFilter): string[] {
+  const { sql, args } = listSql(filter, filter.type === "schema" && hasSchemaIndex(store));
+  return store["ops"].all<{ id: string }>(sql, ...args).map((r) => r.id);
+}
+
+/** The SQL `bornSchemaIds` runs (exported so a test can EXPLAIN exactly it). No ORDER BY: one by id would pick the primary key's full scan. */
+export const BORN_SCHEMA_SQL = `SELECT id FROM memories WHERE birth_route IS NOT NULL AND type = 'schema'`;
+
+/**
+ * The schema rows that carry a `birth_route` (beliefs), by id (L1 step 1,
+ * 2026-12-01): what `Schemas#catchUp` can learn from, through the partial
+ * `memories_birth_route` index (a few dozen rows) rather than a scan of every
+ * row for `type = 'schema'`. Sorted in code, in the order `list` gives. A store
+ * without the column (before v14) has no belief rows: none.
+ */
+export function bornSchemaIds(store: Store): string[] {
+  if (!hasBirthRoute(store)) return [];
+  return store["ops"]
+    .all<{ id: string }>(BORN_SCHEMA_SQL)
+    .map((r) => r.id)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/**
+ * A live row, asked so that `archived` cannot pick the index: the dated reads
+ * below lead with `event_date` and the partial `memories_event_date` serves
+ * them (see `datedMemories`). `recurringMemories` also orders by `+id`, or the
+ * primary key's order would win and the planner would scan every row.
+ */
+const LIVE_BY_DATE = "+archived = 0";
+
+/** The SQL `datedMemories` runs (exported so a test can EXPLAIN exactly it). Binds `to~`, then `since` when given. */
+export function datedMemoriesSql(opts: { archived?: boolean; since?: string } = {}): string {
+  return `SELECT id, event_date FROM memories
+        WHERE event_date IS NOT NULL AND event_date <= ?${opts.since === undefined ? "" : " AND event_date >= ?"}${opts.archived === true ? "" : ` AND ${LIVE_BY_DATE}`}`;
+}
+
+/** The SQL `recurringMemories` runs (exported so a test can EXPLAIN exactly it). */
+export function recurringMemoriesSql(opts: { archived?: boolean } = {}): string {
+  return `SELECT id, event_date, meta FROM memories
+        WHERE event_date IS NOT NULL AND meta LIKE '%"${RECURRING_META}":"%'${opts.archived === true ? "" : ` AND ${LIVE_BY_DATE}`}
+        ORDER BY +id`;
+}
+
 export function datedMemories(store: Store, from: string, to: string, opts: { archived?: boolean; since?: string } = {}): DatedMemory[] {
   // `since` (round 3 of #780): a lexical floor on the stored date, for a caller
   // that knows nothing older can overlap its window. Absent: every dated row.
+  // `+archived` (L1 step 1, 2026-12-01): the unary plus keeps `archived` from
+  // choosing the index, so the planner walks the partial `memories_event_date`
+  // (the ~150 dated rows) rather than `memories_birth` (every live row). Same
+  // predicate, same rows; the calendar filter and the order below are the
+  // code's, untouched. A plus, not `INDEXED BY`: that one throws on a store
+  // without the index. Pinned by an EXPLAIN in store-dated-index.test.ts.
   const rows = store["ops"].all<{ id: string; event_date: string }>(
-    `SELECT id, event_date FROM memories
-        WHERE event_date IS NOT NULL AND event_date <= ?${opts.since === undefined ? "" : " AND event_date >= ?"}${opts.archived === true ? "" : " AND archived = 0"}`,
+    datedMemoriesSql(opts),
     `${to}~`,
     ...(opts.since === undefined ? [] : [opts.since]),
   );
@@ -276,11 +405,7 @@ export function datedMemories(store: Store, from: string, to: string, opts: { ar
 }
 
 export function recurringMemories(store: Store, opts: { archived?: boolean } = {}): RecurringMemory[] {
-  const rows = store["ops"].all<{ id: string; event_date: string; meta: string }>(
-    `SELECT id, event_date, meta FROM memories
-        WHERE event_date IS NOT NULL AND meta LIKE '%"${RECURRING_META}":"%'${opts.archived === true ? "" : " AND archived = 0"}
-        ORDER BY id`,
-  );
+  const rows = store["ops"].all<{ id: string; event_date: string; meta: string }>(recurringMemoriesSql(opts));
   const out: RecurringMemory[] = [];
   for (const r of rows) {
     const rule = recurrenceOfRow(r);
@@ -410,13 +535,21 @@ export function aboutUsWrittenSince(store: Store, since: number, until: number, 
 }
 
 /** The live memories marked done written after a moment, any folder, oldest first: what may show a dated item already happened (WF1). Not the nightly run's. */
+/**
+ * The SQL `doneWrittenSince` runs (exported so a test can EXPLAIN exactly it).
+ * `+archived` (L1 step 1, 2026-12-01): the plain term picked `memories_birth`
+ * and walked every live row on each prompt; with the plus the partial
+ * `memories_created` serves the `created_at` range and the order. Same rows.
+ */
+export const DONE_WRITTEN_SINCE_SQL = `SELECT id FROM memories
+        WHERE type = 'memory' AND +archived = 0 AND superseded_by IS NULL AND status = 'done'
+          AND created_at IS NOT NULL AND created_at > ? AND NOT ${NIGHTLY_SQL}
+        ORDER BY created_at, id LIMIT ?`;
+
 export function doneWrittenSince(store: Store, since: number, limit: number): MemoryRow[] {
   return store["ops"]
     .all<{ id: string }>(
-      `SELECT id FROM memories
-        WHERE type = 'memory' AND archived = 0 AND superseded_by IS NULL AND status = 'done'
-          AND created_at IS NOT NULL AND created_at > ? AND NOT ${NIGHTLY_SQL}
-        ORDER BY created_at, id LIMIT ?`,
+      DONE_WRITTEN_SINCE_SQL,
       since,
       Math.max(0, Math.floor(limit)),
     )

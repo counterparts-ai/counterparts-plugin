@@ -9,7 +9,7 @@
  * Every multi-row mutation is wrapped in a transaction by the seam in `index.ts`.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,7 +20,7 @@ import type { Band, DatedHold, Kind, MemoryPhysics, Salience } from "../types.js
 import type { Db, Row } from "./db.js";
 import { openDb } from "./db.js";
 import { StoreError } from "./errors.js";
-import { PRE_ROWS_READABLE_BY } from "./paths.js";
+import { PRE_ROWS_READABLE_BY, defaultDataDir } from "./paths.js";
 import { preMigrationDir, snapshotBeforeMigration } from "./pre-migration.js";
 import type { ProseType } from "./prose.js";
 
@@ -188,6 +188,18 @@ import type { ProseType } from "./prose.js";
  * asks for it first (`wave2.ts#has`), so a v14 file reads as "nothing learned".
  */
 export const SCHEMA_VERSION = 15;
+/**
+ * The newest store format any release has shipped. **The release bumps it** to
+ * `SCHEMA_VERSION` (docs/RELEASING.md §1); between a format bump and that
+ * release, a checkout carries a format no installed build can read, and it
+ * will not migrate the default store forward (`unreleasedFormatRefusal`).
+ * `npm publish`, the release job, the plugin bundle and the single binaries
+ * refuse while the two differ (`shippedFormatMismatch`). Typed `number`, not
+ * the literal: `SCHEMA_VERSION === SHIPPED_STORE_FORMAT` must still compile
+ * when they differ. ONLY THE RELEASE COMMIT CHANGES THIS: a format-bump PR
+ * that sets it to quiet a refusal disarms the guard.
+ */
+export const SHIPPED_STORE_FORMAT: number = 15;
 /**
  * The oldest schema an OBSERVER may open without a migration having run.
  *
@@ -1619,7 +1631,12 @@ export function openOperational(path: string, opts: OpenOperationalOptions = {})
       // fresh file (no version) has nothing to lose. VACUUM INTO runs on its
       // own connection, which may read while this one holds the lock, and
       // sees the store as it stands before the DDL below.
-      if (now !== null) note = copyBeforeMigrating(path, now, opts);
+      if (now !== null) {
+        // Before the copy, which is the first write a migration makes.
+        const unreleased = unreleasedFormatRefusal(path, now);
+        if (unreleased !== null) throw unreleased;
+        note = copyBeforeMigrating(path, now, opts);
+      }
       for (const sql of DDL) db.exec(sql);
       ensureAddedColumns(db);
       for (const sql of DDL_AFTER_COLUMNS) db.exec(sql);
@@ -1835,6 +1852,72 @@ export const CREATED_TABLES: readonly string[] = DDL.flatMap((sql) => {
   return m === null ? [] : [m[1] as string];
 });
 
+/** Set to `1`, a build carrying an unreleased format migrates the default store anyway. */
+export const ALLOW_DEV_MIGRATION_ENV = "COUNTERPARTS_ALLOW_DEV_MIGRATION";
+
+/** Tests only (`withShippedStoreFormat`): stands in for `SHIPPED_STORE_FORMAT`. */
+let shippedForTest: { value: unknown } | null = null;
+
+/** Tests only: run `fn` as if `SHIPPED_STORE_FORMAT` were `value` (anything, garbage included). */
+export function withShippedStoreFormat<T>(value: unknown, fn: () => T): T {
+  const before = shippedForTest;
+  shippedForTest = { value };
+  try {
+    return fn();
+  } finally {
+    shippedForTest = before;
+  }
+}
+
+/**
+ * The sentence that stops a release, or null when `schema` and `shipped` agree.
+ * Pure, so the publish check and its tests can hand it any pair.
+ */
+export function shippedFormatMismatch(schema: number = SCHEMA_VERSION, shipped: number = SHIPPED_STORE_FORMAT): string | null {
+  if (schema === shipped) return null;
+  return (
+    `refused: this build's store format is ${String(schema)} (SCHEMA_VERSION) but SHIPPED_STORE_FORMAT says ${String(shipped)}; ` +
+    "a release ships the format it carries, so set SHIPPED_STORE_FORMAT in src/core/store/operational.ts to SCHEMA_VERSION first."
+  );
+}
+
+/**
+ * A DEVELOPMENT BUILD DOES NOT UPGRADE THE DEFAULT STORE (2026-11-30). A
+ * checkout carrying a format no release has shipped, opening the store at the
+ * default path, would migrate it forward, and the installed release would then
+ * refuse it `SCHEMA_AHEAD`. Refused here instead, before the copy and the DDL.
+ *
+ * On a release `SCHEMA_VERSION === SHIPPED_STORE_FORMAT` and this is one
+ * integer compare: nothing is read, resolved or thrown. It FAILS OPEN: a
+ * shipped format that is not a sane integer, a path that won't resolve, or
+ * `COUNTERPARTS_ALLOW_DEV_MIGRATION=1` means no guard.
+ */
+function unreleasedFormatRefusal(path: string, found: string): StoreError | null {
+  const shipped = shippedForTest !== null ? shippedForTest.value : SHIPPED_STORE_FORMAT;
+  if (typeof shipped !== "number" || !Number.isInteger(shipped) || shipped < 1) return null;
+  if (SCHEMA_VERSION <= shipped) return null;
+  if ((process.env[ALLOW_DEV_MIGRATION_ENV] ?? "").trim() === "1") return null;
+  let here: string;
+  let fallback: string;
+  try {
+    here = realpathSync.native(dirname(path));
+    fallback = realpathSync.native(defaultDataDir());
+  } catch {
+    return null;
+  }
+  if (here !== fallback) return null;
+  return new StoreError("UNRELEASED_FORMAT_REFUSED", {
+    path,
+    found,
+    expected: SCHEMA_VERSION,
+    shipped,
+    remedy:
+      `This build carries store format ${String(SCHEMA_VERSION)}, which no release has shipped, so it won't upgrade ` +
+      `your default memory (${here}, on format ${found}); name another store, or set ${ALLOW_DEV_MIGRATION_ENV}=1 ` +
+      "(e.g. when you installed a dev build on purpose).",
+  });
+}
+
 /**
  * The copy before a migration, or the refusal that stops it. Throws
  * `MIGRATION_SNAPSHOT_FAILED` inside the transaction, which rolls back: the
@@ -1871,6 +1954,63 @@ function copyBeforeMigrating(path: string, found: string, opts: OpenOperationalO
  * Indexes over columns that `ADDED_COLUMNS` may have just added, so they run
  * AFTER it: on a v6 store `event_date` does not exist while `DDL` runs.
  */
+/**
+ * THE READ INDEXES (L1 step 2, 2026-12-01). Two partial indexes over the rows
+ * a per-prompt read needs, so that no prompt walks every row of `memories`:
+ *
+ *   - `memories_schema`: `Schemas` lists its rows at every open
+ *     (`Store#schemaIds`, ~1,200 of ~14k rows). Partial, not `(type, id)`: a
+ *     full index on `type` flips the planner for `type = 'memory'` reads (88%
+ *     of rows) onto a worse plan, in this build and in older ones (measured in
+ *     the step 2 design check).
+ *   - `memories_told`: recall's lived count is the live count minus the told
+ *     rows (`Store#countMemories` with `notSource`), and `source` is in no
+ *     other index.
+ *
+ * NOT A FORMAT CHANGE, and no version moves. An older build never names them:
+ * SQLite maintains them on its writes and its planner may use them, and its
+ * `ensureCurrentTables` checks tables and triggers only. A store without them
+ * (an observer, a read-only open, a store the worker has not reached) plans as
+ * it did before, so nothing may say `INDEXED BY` either name. Keyed on their
+ * NAMES in `sqlite_master` (`readIndexesMissing`), so a later change to their
+ * columns or predicate needs a new name.
+ */
+export const READ_INDEX_DDL: readonly string[] = [
+  `CREATE INDEX IF NOT EXISTS memories_schema ON memories (id) WHERE type = 'schema'`,
+  `CREATE INDEX IF NOT EXISTS memories_told ON memories (archived, type) WHERE source = 'told'`,
+];
+
+/** The read indexes' names, read off `READ_INDEX_DDL`. */
+export const READ_INDEXES: readonly string[] = READ_INDEX_DDL.map((sql) => {
+  const m = /CREATE INDEX IF NOT EXISTS (\w+)/.exec(sql);
+  if (m === null) throw new Error(`READ_INDEX_DDL: no index name in ${sql}`);
+  return m[1] as string;
+});
+
+/** The read indexes this file does not have yet, by name. */
+export function readIndexesMissing(db: Db): string[] {
+  const have = new Set(
+    db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'memories'").map((r) => r.name),
+  );
+  return READ_INDEXES.filter((n) => !have.has(n));
+}
+
+/**
+ * Build the read indexes a store already at this version lacks, in one
+ * transaction (the worker's, `Store#buildReadIndexes`): each is a full read of
+ * `memories`, which a hook must not pay. The names built, none when another
+ * process built them while this one waited for the lock.
+ */
+export function buildReadIndexes(db: Db): string[] {
+  return db.transaction(() => {
+    const missing = readIndexesMissing(db);
+    for (const sql of READ_INDEX_DDL) {
+      if (missing.some((n) => sql.includes(` ${n} `))) db.exec(sql);
+    }
+    return missing;
+  });
+}
+
 export const DDL_AFTER_COLUMNS: readonly string[] = [
   // v7: `Store.datedMemories` without a scan (prospective/INTERFACE-GAPS §2).
   // Partial, because almost no memory carries one.
@@ -1951,6 +2091,11 @@ export const DDL_AFTER_COLUMNS: readonly string[] = [
   // carry either.
   `CREATE INDEX IF NOT EXISTS memories_subject_kind ON memories (subject_kind) WHERE subject_kind IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS memories_birth_route ON memories (birth_route) WHERE birth_route IS NOT NULL`,
+  // L1 step 2 (2026-12-01): the two per-prompt reads that still walked every
+  // row of `memories` (`READ_INDEXES` below). No version of their own: a store
+  // already at v15 gains them from the worker (`Store#buildReadIndexes`), and
+  // the next batched migration and every fresh store from these lines.
+  ...READ_INDEX_DDL,
 ];
 
 /** Every trigger `DDL_AFTER_COLUMNS` creates, read off the statements (`ensureCurrentTables`). */
@@ -3030,6 +3175,24 @@ export function eraClaimOf(
 }
 
 /**
+ * THE OWNER'S OWN, BY THE ROW'S FIELDS — one rule, read by the era's exempt
+ * (below) and by recall's owner-preference test (`recall/owner-preference.ts`,
+ * LT3-D and LT3-P, 2026-12-01): in the core (`promoted_identity`), `protected`,
+ * about the owner or us, or said by the owner. A field a row does not carry
+ * reads as not set.
+ */
+export function ownerKeptRow(row: {
+  readonly about?: string | null;
+  readonly said_by?: string | null;
+  readonly promoted_identity?: number | null;
+  readonly protected?: number | null;
+}): boolean {
+  if (row.promoted_identity === 1 || row.protected === 1) return true;
+  const about = row.about ?? null;
+  return about === "owner" || about === "us" || (row.said_by ?? null) === "owner";
+}
+
+/**
  * THE ERA'S EXEMPT (2026-10-10): the core, `protected`, about the owner or us,
  * said by the owner, a pending date, a repeating date. Their explicit claims
  * are read as stored; a DEFAULT on one is still read at today's default
@@ -3042,9 +3205,7 @@ function eraExemptRow(
   meta: Record<string, unknown> | null,
   hold: DatedHold | null,
 ): boolean {
-  if (row.promoted_identity === 1 || row.protected === 1) return true;
-  const about = row.about ?? null;
-  if (about === "owner" || about === "us" || (row.said_by ?? null) === "owner") return true;
+  if (ownerKeptRow(row)) return true;
   if (hold !== null && hold.state === "pending") return true;
   return row.event_date !== null && row.event_date !== undefined && row.event_date !== "" && meta !== null && isRecurrence(meta[RECURRING_META]);
 }
