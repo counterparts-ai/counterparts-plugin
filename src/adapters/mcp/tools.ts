@@ -762,8 +762,8 @@ const RECALL: ToolSpec = {
     },
     {
       claim:
-        "A time in the question filters (\"last week\", \"in September\", \"3 days ago\", a date, \"since 09-20\", \"this morning\", \"between 12 and 18 Oct\", \"tomorrow\", \"next week\", \"the next 5 days\"): only memories in the window return, by when it happened, is due (today or a window ahead) or was learned; the header counts matches outside. A past week or month stretches two days each side; a date, range or window ahead is exact; \"before\"/\"after\" a date leave that day out, \"until\"/\"by\" take it in. A window ahead keeps undated matches; with topic words it lists what else is due. \"Around the cut-over\" takes the date of the memory best naming it (header: \"cut-over → 09-21\"); \"the last session\" or \"where did we leave off\" is the session \"Last here\" named, its rows first.",
-      mechanizedBy: "src/core/recall/time-ask.ts#readTimeAsk (rangeAsk, the forward words) + src/adapters/mcp/facts.ts#factsRecall (inWindow, dueIn, lookAhead, alsoDue, lastSession)",
+        "A time in the question filters (\"last week\", \"in September\", \"3 days ago\", a date, \"since 09-20\", \"this morning\", \"between 12 and 18 Oct\", \"tomorrow\", \"next week\", \"the next 5 days\"): only memories in the window are results, by when it happened, is due (today or a window ahead) or was learned; the header counts matches outside. Its best few from before it follow, labelled \"outside the window\". A past week or month stretches two days each side; a date, range or window ahead is exact; \"before\"/\"after\" a date leave that day out; \"until\"/\"by\"/\"as of\" a date take it in. A window ahead keeps undated matches; with topic words it lists what else is due. \"Around the cut-over\" takes the date of the memory best naming it (header: \"cut-over → 09-21\"); \"the last session\" or \"where did we leave off\" is the session \"Last here\" named, its rows first.",
+      mechanizedBy: "src/core/recall/time-ask.ts#readTimeAsk (rangeAsk, the forward words) + src/adapters/mcp/facts.ts#factsRecall (inWindow, dueIn, lookAhead, alsoDue, lastSession, beforeWindow, FACTS_FROM_BEFORE_SIZE)",
     },
     {
       claim:
@@ -810,8 +810,8 @@ const RECALL: ToolSpec = {
     },
     {
       claim:
-        "An answer is bounded and never ships every body at full length: a short fact comes whole, a long one as an excerpt, and the whole answer stays under the result's room. An answer the host truncates is not a smaller answer, it is no answer.",
-      mechanizedBy: "src/adapters/mcp/facts.ts#renderFacts (RECALL_EXCERPT_CHARS, RECALL_RESULT_CHARS)",
+        "An answer is bounded and never ships every body at full length: a short fact comes whole, a long one as an excerpt, and the whole answer stays under the result's room. An answer the host truncates is not a smaller answer, it is no answer. When the question's words reach a long one past its head clearly better than its head, its excerpt keeps the head's first sentence and adds the part they reach, \" … \" between, in the same room; otherwise its head, as before (QX1, 2026-12-01).",
+      mechanizedBy: "src/adapters/mcp/facts.ts#renderFacts (RECALL_EXCERPT_CHARS, RECALL_RESULT_CHARS); src/adapters/mcp/deliberate.ts#focusExcerpt",
     },
     {
       claim:
@@ -1039,7 +1039,7 @@ const SESSION_END: ToolSpec = {
     },
     {
       claim:
-        "`retireHandoff` retires handoffs in THIS directory by id, whoever wrote them — for one whose work this session finished. An id that is not a handoff here not yet retired is refused by name and nothing is touched. A successful `handoff` write lists the other sessions' handoffs standing here (`others`), so a finished one can be retired in the same call.",
+        "`retireHandoff` retires handoffs in THIS directory by id, whoever wrote them — for one whose work this session finished. An id that is not a handoff here not yet retired is refused by name and nothing is touched. A successful `handoff` write lists the other sessions' handoffs standing here (`others`), so a finished one can be retired in the same call. The handoff the same call writes is never retired by it: its id comes back `kept`.",
       mechanizedBy: "src/core/handoff/index.ts#Handoffs.retire",
     },
     {
@@ -1091,7 +1091,7 @@ const SESSION_END: ToolSpec = {
         description:
           "Not a memory: where unfinished work here stands, leading with \"next: …\". Replaces your earlier one; \"\" retires it. Not needed when the work is done and a chapter says so.",
       },
-      retireHandoff: { type: "array", items: { type: "string" }, description: "Ids (sch_…) of handoffs here whose work is done." },
+      retireHandoff: { type: "array", items: { type: "string" }, description: "Ids (sch_…) of handoffs here whose work is done; a `handoff` in this call already replaces yours." },
       writeUp: { type: "string", description: "Only the ended session a write-up pointer named, as it says." },
       part: { type: "integer", minimum: 1 },
       nothing: { type: "string", description: "With writeUp and memories: []: why nothing was worth keeping." },
@@ -1947,7 +1947,7 @@ export const CLAUDE_AI_WORDS: Readonly<
     summary:
       "Dreaming, once a day: replay since the last dream (merge near-copies, link, note a pattern or contradiction), kept in a dream journal and undoable as a whole, between day's end and a reflection. Phases: `launch` (the run's steps), `writer`, `begin`, `part`, `propose`, `journal` (the run's own), `decline` (not today), `setting` (auto, ask, off), `undo`.",
     admission:
-      "Call `launch` when the person asks you to dream, when the wake says this conversation runs the night (then reply), or in their night routine; then follow the steps it returns, in order, passing the same session. `setting`: off for 'no dreams', ask to be asked first, auto for once a day on its own; `decline` for not today.",
+      "Call `launch` when the person asks you to dream, when the wake says this conversation runs the night (then reply), or in their night routine; it returns the night's procedure as text, its calls on the same session. `setting`: off for 'no dreams', ask to be asked first, auto for once a day on its own; `decline` for not today.",
     negativeExamples: [
       "Do NOT start a dream nobody asked for: only on the person's word, when the wake says this conversation runs the night, or in their routine.",
       "Do NOT save what a dream did as something that happened: tell it as a dream.",
@@ -1958,7 +1958,7 @@ export const CLAUDE_AI_WORDS: Readonly<
     summary:
       "Reflection, usually after the dream: a few quiet minutes on yourself, the person and the two of you, citing the memories your thoughts rest on. It keeps an entry, may rewrite your self page and leave a short morning share. Phases: `launch` (on its own), `begin`, `part`, `finish` (the run's own), `settle`, `told`, `close`, `reopen`.",
     admission:
-      "After a dream (in the day's first conversation or the person's night routine), the run calls `begin` and `finish` as its steps say. On its own, call `launch` when the person asks you to reflect, or when the wake says a reflection was cut off, and follow its steps. `told` only for a share your own `launch` handed back; `close` or `reopen` only on the person's word.",
+      "After a dream (in the day's first chat or their night routine), the run calls `begin` and `finish` as its steps say. On its own, call `launch` when the person asks you to reflect, or when the wake says a reflection was cut off; it returns the procedure as text. `told` only for a share your own `launch` handed back; `close` or `reopen` only on the person's word.",
   },
 };
 
