@@ -120,6 +120,7 @@ export const SHORT: Record<string, string | readonly string[]> = {
   uninstall: "Remove Counterparts; keeps your memory unless you say otherwise",
   // ── your data ──
   export: "A copy of your memory you can take anywhere, encrypted with --passphrase",
+  import: "Use a memory file (Counterparts Online's download); sets this one aside",
   backup: "Save a snapshot of your memory to a folder",
   remove: "Delete one memory for good",
   delete: "Delete one kind of data: conversation text, backups or the activity log",
@@ -200,6 +201,9 @@ export const ADVANCED: readonly string[] = [
   "catch-up",
   "init",
   "delete",
+  // On this shelf, not the first page: that page is the owner's approved
+  // screen (`docs/new-user-findings.md`), and changes only on his word.
+  "import",
   "start-fresh",
   "rollback",
   "verify",
@@ -267,10 +271,10 @@ function shortLine(name: string, column: number): string[] {
 const ASK_A_COMMAND = "counterparts help <command>   everything a command can do";
 const ASK_ADVANCED = "counterparts help advanced    maintenance and developer commands";
 const HOME_PAGE = "https://www.npmjs.com/package/counterparts";
-/** Where to send a bug, and anything else (Mike, 2026-11-04). */
+/** Where to send a bug, and anything else (Mike, 2026-11-04; support@ since 2026-12-02, board #19). */
 const FEEDBACK = [
   "Bugs: https://github.com/mlapeter/counterparts/issues",
-  "Anything else: mike@resonantventures.com",
+  "Anything else: support@counterparts.ai",
 ];
 
 /**
