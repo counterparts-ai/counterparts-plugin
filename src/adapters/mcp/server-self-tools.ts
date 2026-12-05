@@ -12,6 +12,9 @@ import {
   NIGHT_WRITER_TOOL,
   NO_PAGE_VERSION,
   SELF_TUNABLES,
+  STORY_RESERVE_FIRST_CUT,
+  pageCraftRule,
+  pageFormOf,
   pageSections,
   pageTooLargeDetail,
 } from "../../core/self/index.js";
@@ -318,7 +321,7 @@ export function dreamTool(server: McpServer, args: Record<string, unknown>): Too
             // the room in bytes, said plainly; a page past it is sent back
             // once, with how far over, to be cut and sent again.
             how:
-              `Read the block. If something about who you are moved on ${out.about}, call the self_page tool with the WHOLE page, reason, ifVersion: ${String(out.version ?? NO_PAGE_VERSION)} and session: ${session}; if nothing moved, write nothing — that is an answer too. The whole page has ${String(server.counterpart.self.tunables.PAGE_ROOM_BYTES)} bytes of room (UTF-8), and should stay thin. If self_page answers past-room, cut by \`over\` bytes or more and send the whole page again — cut, don't add a short version. If the answer has a roomNote, do what it says before you go on.` +
+              `Read the block. If something about who you are moved on ${out.about}, call the self_page tool with the WHOLE page, reason, ifVersion: ${String(out.version ?? NO_PAGE_VERSION)} and session: ${session}; if nothing moved, write nothing — that is an answer too. The whole page has ${String(server.counterpart.self.storyReserve()?.room ?? server.counterpart.self.tunables.PAGE_ROOM_BYTES)} bytes of room (UTF-8), and should stay thin. If self_page answers past-room, cut by \`over\` bytes or more and send the whole page again — cut, don't add a short version. If the answer has a roomNote, do what it says before you go on.` +
               // THE DAY SUMMARY (2026-10-23, lane D2, `self.DAY_SUMMARY`, read at use).
               (SELF_TUNABLES.DAY_SUMMARY ? ` ${daySummaryHow(out.about, session)}` : ""),
             ...(next === null ? {} : { next: `Then: ${next}` }),
@@ -969,6 +972,11 @@ export function selfPageTool(server: McpServer, args: Record<string, unknown>): 
       ...toldAnswer,
       ...notReadAnswer,
       detail: PAGE_REFUSAL_DETAIL[written.reason] ?? "The page was not written.",
+      // THE CRAFT RULE AT THE CUT (D-CRAFT, 2026-12-04): on a full page the
+      // writer decides what leaves at this refusal, not in the block it read
+      // first. Day's end on an own-form store hears the same rule again here,
+      // word for word and no wider (`stories.ts#pageCraftRule`).
+      ...(written.reason === "past-room" && common.by === "writer" && pageFormOf(server.counterpart.store) === "own" ? { beforeYouCut: firstCutToo(server, pageCraftRule("`setDown`")) } : {}),
     });
   }
   return server["result"](
@@ -1514,5 +1522,19 @@ function recordNightLists(server: McpServer, tool: string, phase: string, receiv
     store.appendEvent({ name: NIGHT_LISTS_EVENT, day: store.livedDay(), payload: { tool, phase, session: server.session, received, accepted } });
   } catch {
     /* the call stands; the row is bookkeeping */
+  }
+}
+
+/**
+ * THE FIRST CUT AT THE REFUSAL (A, review of #946): the night the story
+ * reserve's base is taken, the refusal day's end chooses its cuts at says where
+ * to cut first, as its block did. The reserve off, or not newly held: the rule alone.
+ */
+function firstCutToo(server: McpServer, rule: string): string {
+  try {
+    const r = server.counterpart.self.storyReserve();
+    return r !== null && r.first && r.held > 0 ? `${rule} ${STORY_RESERVE_FIRST_CUT}` : rule;
+  } catch {
+    return rule;
   }
 }

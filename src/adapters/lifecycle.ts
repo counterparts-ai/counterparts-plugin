@@ -67,7 +67,7 @@ import type {
 } from "../core/remember/index.js";
 import { calendarDate } from "../core/self/index.js";
 import { ONE_TAG, markerFields, storeMarker } from "./store-id.js";
-import { ahaDue, ahaLine, markAha, meetPending, meetState, noteOffered, offerDue, offerLine, onboardingMarker, settleOffer } from "../core/onboarding.js";
+import { ahaDue, ahaLine, markAha, meetPending, meetState, noteOffered, offerDue, offerLine, onboardingMarker, repeatOffer, settleOffer } from "../core/onboarding.js";
 import { localClock, localDate, readableDate } from "../core/time.js";
 import { PLAIN_CROSS_LOOKBACK_DAYS } from "../core/prospective/index.js";
 import { crossingWindow, readPresence } from "./presence.js";
@@ -423,10 +423,12 @@ export interface HostLifecycle {
    *  registry's note of the sentinel it was printed with; with `tags`, the
    *  host's markers in its head tag (2026-10-20, ONE TAG). */
   composeWake(
-    input: SessionInput & { readonly source?: string; readonly withoutHandoffs?: boolean },
+    input: SessionInput & { readonly source?: string; readonly withoutHandoffs?: boolean; readonly deferStillOpen?: boolean },
     budget: number | undefined,
     tags?: () => readonly string[],
   ): ReturnType<Counterpart["wake"]> & { readonly tags?: readonly string[]; readonly tagged?: boolean };
+  /** "Still open"'s raises for a wake composed with `deferStillOpen`, written now (the hooks door's commit, PLG1). */
+  noteStillOpenShownFor(input: SessionInput, woke: ReturnType<Counterpart["wake"]>): void;
   /** `Now: Fri 25 Sep 2026, 1:40 pm MDT` — the lifecycle's clock, in the store's zone. */
   nowLine(): string;
   /** Plain reminders due today — a READ; nothing is claimed. */
@@ -462,6 +464,9 @@ export interface HostLifecycle {
   /** Whether that pointer is retired: dreaming `auto`, where the nightly run
    *  catches up on everything owed (2026-10-11). A read. */
   writeUpPointerRetired(): boolean;
+  /** Whether `deliverWriteUpAsk` might point at a write-up for this session: a READ that writes and emits
+   *  nothing, and may say yes where the delivery would then give way (the hooks door, PLG1). */
+  writeUpPointerMayBeDue(input: SessionInput): boolean;
 
   /** The detached worker, planned, started and counted. */
   spawnWorker(input?: SessionInput): SpawnOutcome;
@@ -615,7 +620,7 @@ export class Lifecycle implements HostLifecycle {
    * marker settles the meeting's state, which the compose does not read.
    */
   composeWake(
-    input: SessionInput & { readonly source?: string; readonly withoutHandoffs?: boolean },
+    input: SessionInput & { readonly source?: string; readonly withoutHandoffs?: boolean; readonly deferStillOpen?: boolean },
     budget: number | undefined,
     tags?: () => readonly string[],
   ): ReturnType<Counterpart["wake"]> & { readonly tags?: readonly string[]; readonly tagged?: boolean } {
@@ -649,8 +654,14 @@ export class Lifecycle implements HostLifecycle {
     // Still open's lines are raises (the putty, 2026-11-13): shown to a person, so
     // not a night's own wake and not a headless (agent) session's, which follow
     // the schedule but use none of it up.
-    if (input.nightRun !== true && input.attended !== false && !this.headlessSession(input.sessionId)) this.counterpart.noteStillOpenShown(woke.stillOpenShown ?? woke.threads ?? [], input.sessionId);
+    // `deferStillOpen` (the hooks door, PLG1): not yet; `noteStillOpenShownFor` writes them once the hook says
+    // the wake was shown.
+    if (input.deferStillOpen !== true) this.noteStillOpenShownFor(input, woke);
     return woke;
+  }
+
+  noteStillOpenShownFor(input: SessionInput, woke: ReturnType<Counterpart["wake"]>): void {
+    if (input.nightRun !== true && input.attended !== false && !this.headlessSession(input.sessionId)) this.counterpart.noteStillOpenShown(woke.stillOpenShown ?? woke.threads ?? [], input.sessionId);
   }
 
   /** Whether the registry names this session as one nobody attends (an agent's, `NON_INTERACTIVE_ENTRYPOINTS`). Unknown: attended. */
@@ -847,7 +858,7 @@ export class Lifecycle implements HostLifecycle {
       if (offer.due) {
         return {
           kind: "offer",
-          text: offerLine(offer.state, { web: this.host === CLAUDE_AI_HOST }),
+          text: offerLine(offer.state, { web: this.host === CLAUDE_AI_HOST, repeat: repeatOffer(store, on) }),
           commit: () => {
             noteOffered(store, { on, session: input.sessionId, state: false });
             this.emit("adapter.meet.offered", { state: offer.state });
@@ -907,10 +918,15 @@ export class Lifecycle implements HostLifecycle {
     }
   }
 
-  /** Is the first meeting still to happen? The first-launch scope question waits while it is: the meeting asks where. */
-  meetPending(): boolean {
+  /**
+   * Does the first-launch scope question still wait on the first meeting? It
+   * does while the meeting's offer is still being made (the meeting asks
+   * where); once the offer has stopped (`MEET_OFFER_DAYS`), it gets its turn.
+   */
+  meetPending(input: { readonly at?: string | undefined }): boolean {
     try {
-      return meetPending(this.counterpart.store);
+      const store = this.counterpart.store;
+      return meetPending(store, input.at ?? store.today());
     } catch {
       return false;
     }
@@ -1101,6 +1117,40 @@ export class Lifecycle implements HostLifecycle {
    * fetch that session's words — then the day's count and the durable outcome.
    * A mark that will not land hands nothing over.
    */
+  /**
+   * MIGHT A POINTER BE DUE? (PLG1, 2026-12-03.) The hooks door's wake leaves the pointer out (delivering it is
+   * its mark) and must know whether a later `wake` would give one, to word its lead line. The same first
+   * checks as `deliverWriteUpAsk`, up to "something is owed", and nothing after: no prune, no claim, no
+   * record, no event. It errs toward yes (the room and a claim elsewhere are not weighed), the safe side: a
+   * yes only keeps the lead line from telling the model not to call `wake`. Never throws (false).
+   */
+  writeUpPointerMayBeDue(input: SessionInput): boolean {
+    try {
+      if (this.observer) return false;
+      if (input.sessionId.length === 0 || input.nightRun === true) return false;
+      if (this.writeUpPointerRetired()) return false;
+      const store = this.counterpart.store;
+      const dir = store.dir;
+      if (readSession(dir, input.sessionId)?.writeUpPointer !== undefined) return false;
+      const today = this.counterpart.self.calendarToday();
+      const spentToday =
+        store.getMeta(WRITE_UP_ASK_DATE_KEY) === today ? Number(store.getMeta(WRITE_UP_ASK_COUNT_KEY) ?? "0") : 0;
+      if (spentToday >= TUNABLES.WRITE_UP_ASKS_PER_DAY) return false;
+      const plan = writeUpPlan({ store, spans: this.counterpart.spans });
+      const zone = store.zone();
+      const folders = this.writeUpFolders();
+      const owed = owedWriteUps(plan, dir, input.scope, this.nowFn(), {
+        exclude: input.sessionId,
+        progress: readWriteUpProgress(store),
+        pointedToday: (at) => calendarDate(at, zone) === today,
+        ...(folders === undefined ? {} : { folders }),
+      });
+      return owed.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
   deliverWriteUpAsk(
     input: SessionInput,
     spent: number,
@@ -2263,12 +2313,18 @@ export function plainLine(r: Pick<PlainReminder, "beat" | "precision" | "lastDay
 }
 
 /**
- * The MODEL's copy of one plain reminder: says it was asked for, and names the
+ * The MODEL's copy of one plain reminder: says whose it is, and names the
  * memory so it can be looked up. One line, no newline — `what` is folded to
  * single spaces upstream — so `withoutPlain` can take it back out by line.
+ *
+ * A LABEL, NOT A DUTY (WK2-LEAK, 2026-12-03): it said "Plain reminder (they
+ * asked to be told)", and claude.ai said that back in its own voice — "I'm
+ * required to tell you about all of them, even the dentist." The label names
+ * what the line is and carries no verb about asking, telling or owing; the
+ * line's being here is what gets it said.
  */
 export function plainContextLine(r: Pick<PlainReminder, "beat" | "precision" | "lastDay" | "what" | "memoryId" | "late" | "crossFrom">): string {
-  return `Plain reminder (they asked to be told) — ${plainLine(r)} [${r.memoryId}]`;
+  return `Their reminder — ${plainLine(r)} [${r.memoryId}]`;
 }
 
 /** An error's code, or its name, or `UNKNOWN` — ids and codes only on a row. */

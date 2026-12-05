@@ -38,7 +38,7 @@ memory should be on, what you're working on, something you've loved, how you lik
 talked to). Your answers become ordinary memories; a question you skip stores nothing.
 Claude offers it at the end of its first reply (with the sidebar installed, the sidebar
 starts it instead, before you type).
-Say "later" and it is offered again another day, on three days at most;
+Say "later" and it is offered once more, briefly, on another day;
 `/counterparts:meet` starts it any time.
 A memory that already existed is never offered it. Check its health any time with
 `/counterparts:doctor`.

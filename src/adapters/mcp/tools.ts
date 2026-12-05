@@ -64,7 +64,7 @@ import { LAST_EXCHANGE_HANDLE } from "../../core/handoff/last-exchange.js";
 import { HANDOFFS_HERE_HANDLE } from "../../core/handoff/index.js";
 import { RECALL_MAX_IDS } from "./deliberate.js";
 import { FACTS_MEANING_CAP, FACTS_PAGE_SIZE, FACTS_TAIL_SIZE } from "./facts.js";
-import { RECURRENCES } from "../../core/time.js";
+import { NONE_WORD, RECURRENCES } from "../../core/time.js";
 import { PAGE_ROOM_BYTES, STILL_OPEN_HANDLE } from "../../core/self/briefing.js";
 import { MANUAL_HANDLE } from "./manual.js";
 import { DELETED_HANDLE } from "../../core/removal-hold.js";
@@ -248,7 +248,18 @@ function annotate(title: string, hints: { readOnly: boolean; destructive?: boole
  * `predictive`, a feeling's `core`, `strength`, `valence`, `beneath`,
  * `other_word`) is still read. So the write tools publish no
  * `additionalProperties: false`: a client that validates must not reject a
- * shape the server still takes.
+ * shape the server still takes. Since GM2 (2026-12-03) the feeling and trait
+ * items are published as strings alone and the date fields as one `type`
+ * (Gemini refuses a type array, `portable-schema.ts`), so a validating client
+ * would now refuse the object form or a `null`; the server reads both still.
+ * Since GM3 (2026-12-03) NO tool publishes `additionalProperties` at all: Gemini's
+ * `parameters` (the OpenAPI subset its app hands MCP schemas to) refuses the
+ * keyword, and one tool carrying it failed the whole request. The server never
+ * validated against a schema: an argument a tool does not name is ignored by its
+ * handler, as it always was. The few a handler reads without a host publishing
+ * them are on purpose: recall's `query` (read as `question`), claude.ai's scope
+ * `updates` (refused by name, `updates-not-here`), Desktop's wake `night` (a
+ * quiet wake, for the night's own run).
  */
 
 /**
@@ -329,7 +340,7 @@ export const UNRESOLVED_PROPERTY = {
  * never demanded; a date goes in `eventDate`. Kept in the memory's meta.
  */
 export const SETTLES_WHEN_PROPERTY = {
-  type: ["string", "null"],
+  type: "string",
   description: "With unresolved: what would settle it.",
 } as const;
 
@@ -354,7 +365,7 @@ export const STORY_PROPERTY = {
  */
 const FEELINGS_PROPERTY = {
   type: "array",
-  items: { type: ["string", "object"] },
+  items: { type: "string" },
   description: "One per feeling: \"self: relieved — what carried it\" (or owner:). One feeling word, then what carried it; an unusual word takes its core in parentheses: \"word (calm) — …\".",
 } as const;
 
@@ -365,7 +376,7 @@ const FEELINGS_PROPERTY = {
  */
 const FEELINGS_NOW_PROPERTY = {
   type: "array",
-  items: { type: ["string", "object"] },
+  items: { type: "string" },
   description: "When a memory shown here feels different now: \"<id>: word — what changed\".",
 } as const;
 
@@ -378,7 +389,7 @@ const FEELINGS_NOW_PROPERTY = {
  */
 const TRAITS_PROPERTY = {
   type: "array",
-  items: { type: ["string", "object"] },
+  items: { type: "string" },
   description:
     "Rare: how you acted, as \"pole — what showed it\": careful/bold, agreeable/candid, guarded/open, focused/curious, following/initiating, inward/outward, serious/playful.",
 } as const;
@@ -395,9 +406,9 @@ const TRAITS_PROPERTY = {
  * back in the reply's `reminder.carriedOver` (`server-args.ts#reminderEcho`).
  */
 const EVENT_DATE_PROPERTY = {
-  type: ["string", "null"],
+  type: "string",
   description:
-    "A future date it should come back on: \"2026-10-15\", \"2026-10\", \"2026-10-20..2026-10-31\" or words like \"next Friday\". A past date is occurredOn; null drops it. If the dated thing moves or is cancelled: `updates` with the old memory's id and the new date here (null to cancel), not a new memory beside it.",
+    "A future date it should come back on: \"2026-10-15\", \"2026-10\", \"2026-10-20..2026-10-31\" or words like \"next Friday\". A past date is occurredOn; \"none\" drops it. If the dated thing moves or is cancelled: `updates` with the old memory's id and the new date here (\"none\" to cancel), not a new memory beside it.",
 } as const;
 
 /**
@@ -405,9 +416,9 @@ const EVENT_DATE_PROPERTY = {
  * lightly): how often a DAY comes round, anchored on it, in `meta.recurring`.
  */
 const RECURRING_PROPERTY = {
-  type: ["string", "null"],
-  enum: [...RECURRENCES, null],
-  description: "With a day eventDate.",
+  type: "string",
+  enum: [...RECURRENCES, NONE_WORD],
+  description: "With a day eventDate; \"none\" ends a repeat.",
 } as const;
 
 /**
@@ -417,8 +428,8 @@ const RECURRING_PROPERTY = {
  * time because the context is here now; recall does not guess them.
  */
 const OCCURRED_ON_PROPERTY = {
-  type: ["string", "null"],
-  description: "When it happened: a date, month, range or \"yesterday\".",
+  type: "string",
+  description: "When it happened: a date, month, range or \"yesterday\"; \"none\" carries no date onto a revision.",
 } as const;
 
 const SAID_BY_PROPERTY = { type: "string", enum: ["owner", "self", "inferred"] } as const;
@@ -430,10 +441,19 @@ const SAID_BY_PROPERTY = { type: "string", enum: ["owner", "self", "inferred"] }
  * close sweep leaves it open. Unsaid, a model marked "she asked me, don't
  * answer yet" with it: the inversion.
  */
+/**
+ * WHO SAID IT (WK1, 2026-12-03): a memory kept someone's rephrasing, called
+ * "your line", as the counterpart's own words, and a journal draft credited it.
+ * Source monitoring, the human slip: the words kept, their speaker borrowed.
+ */
+const QUOTE_SOURCE_TEXT =
+  ' Say whose words a quote is; "your line" from someone else is their attribution, not fact: check the original if at hand.';
+const TITLE_QUOTE_TEXT = "Name whose words a quoted title is.";
+
 const STATUS_PROPERTY = {
   type: "string",
   enum: ["done", "planned", "proposed", "asked"],
-  description: "asked: a question or request of yours, waiting on them, not one they asked you.",
+  description: "asked: a question or request of yours, waiting on them, not one they asked you. One ask per memory.",
 } as const;
 
 const KIND_PROPERTY = { type: "string", enum: ["self", "person", "entity", "skill", "place", "fact"] } as const;
@@ -444,7 +464,7 @@ const KIND_PROPERTY = { type: "string", enum: ["self", "person", "entity", "skil
  * subject.
  */
 const TAGS_PROPERTY = {
-  type: ["array", "null"],
+  type: "array",
   items: { type: "string" },
   description: "3-5 short lowercase topics.",
 } as const;
@@ -452,7 +472,7 @@ const TAGS_PROPERTY = {
 /** The claim `remember` and `session_end` share for the three fields (v12). */
 const WRITE_FACTS_PRIVILEGE: Privilege = {
   claim:
-    "`occurredOn`, `saidBy` and `status` are FIELDS you fill, never read out of your text. One that cannot be read is dropped and said beside the memory, which is stored all the same; revising a memory by its id with `updates` carries all three over unless you send your own (occurredOn null: no date carried).",
+    "`occurredOn`, `saidBy` and `status` are FIELDS you fill, never read out of your text. One that cannot be read is dropped and said beside the memory, which is stored all the same; revising a memory by its id with `updates` carries all three over unless you send your own (occurredOn \"none\": no date carried).",
   mechanizedBy:
     "src/adapters/mcp/server.ts#readWriteFacts -> src/core/counterpart.ts#carryFacts -> src/core/mint.ts#mintProposal -> src/core/store/index.ts#insertOne (occurred_on, said_by, status)",
 };
@@ -485,7 +505,7 @@ const REMINDER_PRIVILEGES: readonly Privilege[] = [
   },
   {
     claim:
-      "A revision OWNS the reminder: revising a dated memory by its id carries its date and remind over unless you send your own (null drops the date), and the old memory's date is cleared — kept in its version — so one reminder never comes back twice. A later revision of the older id still finds the reminder where it moved, and what was already said or used for the same window still counts.",
+      "A revision OWNS the reminder: revising a dated memory by its id carries its date and remind over unless you send your own (\"none\" drops the date), and the old memory's date is cleared — kept in its version — so one reminder never comes back twice. A later revision of the older id still finds the reminder where it moved, and what was already said or used for the same window still counts.",
     mechanizedBy:
       "src/core/counterpart.ts#carryReminder + reminderHolder + moveReminder -> src/core/store/index.ts#revise (eventDate: null, meta.reminderMovedTo) -> src/core/prospective/index.ts#lineage (meta.reminderFrom)",
   },
@@ -504,7 +524,7 @@ const HOW_PROPERTY = {
 
 /** The id a memory revises, said once for both write tools. */
 const UPDATES_TEXT =
-  "Id of a memory this revises. To close a done one: its id with `eventDate: null` or `unresolved: false`, and a line saying it is done; a repeating reminder done this once: status \"done\", no eventDate.";
+  "Id of a memory this revises. To close a done one: its id with `eventDate: \"none\"` or `unresolved: false`, and a line saying it is done; a repeating reminder done this once: status \"done\", no eventDate.";
 
 /** Settling two memories that already exist, on `remember` (2026-09-29). */
 const SETTLE_PROPERTY = {
@@ -672,8 +692,8 @@ const REMEMBER: ToolSpec = {
   inputSchema: {
     type: "object",
     properties: {
-      text: { type: "string", description: "Required: what to remember, in your own words; lists, numbers and quotes word for word. To close one, a line saying it is done." },
-      title: { type: "string", description: "One line naming it; recall opens it by exact title." },
+      text: { type: "string", description: `Required: what to remember, in your own words; lists, numbers and quotes word for word.${QUOTE_SOURCE_TEXT} To close one, a line saying it is done.` },
+      title: { type: "string", description: `One line naming it; recall opens it by exact title. ${TITLE_QUOTE_TEXT}` },
       about: ABOUT_PROPERTY,
       kind: KIND_PROPERTY,
       salience: { type: "number", minimum: 0, maximum: 1, description: SALIENCE_TEXT },
@@ -862,7 +882,6 @@ const RECALL: ToolSpec = {
       },
     },
     required: [],
-    additionalProperties: false,
   },
 };
 
@@ -901,7 +920,7 @@ const STATUS: ToolSpec = {
       mechanizedBy: "src/adapters/mcp/server.ts#standDown",
     },
   ],
-  inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
+  inputSchema: { type: "object", properties: {}, required: [] },
 };
 
 /**
@@ -1062,8 +1081,8 @@ const SESSION_END: ToolSpec = {
         items: {
           type: "object",
           properties: {
-            content: { type: "string", description: "Required (text works too): the memory, in your own words; lists, numbers and quotes word for word. To close one, a line saying it is done." },
-            title: { type: "string" },
+            content: { type: "string", description: `Required (text works too): the memory, in your own words; lists, numbers and quotes word for word.${QUOTE_SOURCE_TEXT} To close one, a line saying it is done.` },
+            title: { type: "string", description: TITLE_QUOTE_TEXT },
             about: { ...ABOUT_PROPERTY, description: "Mark anything personal owner or us so it reaches every folder." },
             kind: KIND_PROPERTY,
             salience: { type: "number", minimum: 0, maximum: 1, description: "0-1: how much it caught you; unset for routine." },
@@ -1253,7 +1272,6 @@ const SCOPE: ToolSpec = {
       updates: UPDATES_PROPERTY,
     },
     required: [],
-    additionalProperties: false,
   },
 };
 
@@ -1311,11 +1329,18 @@ export const NIGHT_FIELD_SHAPES: Readonly<Record<"self_page" | "reflect" | "drea
 // Bare, their prompts naming every key: reflect.feelings and reflect.traits (the
 // reflection's instructions), dream.tagged, merges and kinds (`dream/tags.ts#tagsPrompt`).
 export const NIGHT_FIELDS_SHAPED: ReadonlySet<string> = new Set(["self_page.claims", "self_page.setDown", "reflect.page", "reflect.share", "reflect.beliefs", "reflect.about", "reflect.core", "reflect.closeNow"]);
-/** A night field as published: its shape, or bare (`{ type }`) when its prompt names the keys. */
+/**
+ * A night field as published: its shape, or bare when its prompt names the keys. A bare LIST
+ * still carries `items` with the entry's property names and types, nothing required (GM2,
+ * 2026-12-03): an array with no `items` is refused by Gemini's function declarations
+ * ("items: missing field"), and one bad declaration fails every tool there.
+ */
 function nightField(tool: keyof typeof NIGHT_FIELD_SHAPES, field: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
   const whole = NIGHT_FIELD_SHAPES[tool][field];
   if (whole === undefined) throw new Error(`NIGHT_FIELD_SHAPES has no ${tool}.${field}`);
-  return NIGHT_FIELDS_SHAPED.has(`${tool}.${field}`) ? { ...whole, ...extra } : { type: whole["type"], ...extra };
+  if (NIGHT_FIELDS_SHAPED.has(`${tool}.${field}`)) return { ...whole, ...extra };
+  const entry = whole["items"] as { properties?: Record<string, unknown> } | undefined;
+  return whole["type"] === "array" && entry !== undefined ? { type: "array", items: { type: "object", properties: entry.properties }, ...extra } : { type: whole["type"], ...extra };
 }
 
 /**
@@ -1656,7 +1681,6 @@ const MEET: ToolSpec = {
       traits: { type: "array", items: { type: "string" }, description: "Style character: the traits you said back; other: their words." },
     },
     required: [],
-    additionalProperties: false,
   },
 };
 
@@ -1715,7 +1739,7 @@ export const WAKE: ToolSpec = {
       mechanizedBy: "src/adapters/mcp/server.ts#standDown",
     },
   ],
-  inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
+  inputSchema: { type: "object", properties: {}, required: [] },
 };
 
 /**
@@ -1864,7 +1888,6 @@ export const CLAUDE_AI_WAKE: ToolSpec = {
       },
     },
     required: [],
-    additionalProperties: false,
   },
 };
 
@@ -2026,7 +2049,6 @@ export const CLAUDE_AI_SCOPE: ToolSpec = {
       },
     },
     required: [],
-    additionalProperties: false,
   },
 };
 
@@ -2261,7 +2283,6 @@ export const CLAUDE_AI_DELETE: ToolSpec = {
       undo: { type: "boolean", description: "true brings back a memory deleted in the last 24 hours." },
     },
     required: ["id"],
-    additionalProperties: false,
   },
 };
 

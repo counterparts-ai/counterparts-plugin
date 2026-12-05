@@ -2,6 +2,7 @@
    boot — see `app.js`); coming back to it only redraws what is laid out by
    width. */
 import { $ } from "../shared/dom.js";
+import { HOST } from "../shared/host.js";
 import { tabs } from "../shared/state.js";
 import { PAGE, TABS } from "./pages.js";
 
@@ -32,6 +33,8 @@ export function showTab(hash, push) {
     const link = $("nav-" + t);
     if (link) link.classList.toggle("on", t === name);
   }
+  const more = $("nav-more");
+  if (more) more.classList.toggle("on", more.querySelector("a.on") !== null);
   if (push) history.replaceState(null, "", "#" + name + rest);
   const page = PAGE[name];
   let drawn;
@@ -42,8 +45,43 @@ export function showTab(hash, push) {
   }
 }
 
+/* WARM3 (2026-12-03), hosted: Home · Memories · Settings (the account page), and the rest under More, in plain
+   case: Subjects, Self, Flow, Health (WARM3b: every other page, as the WARM3 brief has it; one hosted doesn't show
+   yet says so in its one line, shell/pages.js). The `nav-<tab>` ids stay, so switching marks the same links. */
+const PRIMARY = ["home", "memories"];
+const LABEL = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+
+/* WALK4 (1): the account page is "Set up" while nothing is connected (the server's `counterparts-ai` tag says
+   `none`; no tag keeps "Settings"), as the account page's own header says. */
+function setUp() {
+  const m = document.querySelector('meta[name="counterparts-ai"]');
+  return m !== null && m.getAttribute("content") === "none";
+}
+
+function warmNav() {
+  const link = (t) => '<a id="nav-' + t + '" href="#' + t + '">' + LABEL(t) + "</a>";
+  const more = TABS.filter((t) => !PRIMARY.includes(t));
+  return PRIMARY.filter((t) => TABS.includes(t)).map(link).join("") +
+    '<a id="nav-settings" href="/account">' + (setUp() ? "Set up" : "Settings") + "</a>" +
+    (more.length === 0 ? "" : '<details class="nav-more" id="nav-more"><summary>More</summary><div class="nav-more-list">' + more.map(link).join("") + "</div></details>");
+}
+
 export function mountNav() {
-  $("nav").innerHTML = TABS.map((t) => '<a id="nav-' + t + '" href="#' + t + '">' + t + "</a>").join("");
-  for (const t of TABS) $("nav-" + t).onclick = (e) => { e.preventDefault(); showTab(t, true); };
+  $("nav").innerHTML = HOST.warmHome ? warmNav() : TABS.map((t) => '<a id="nav-' + t + '" href="#' + t + '">' + t + "</a>").join("");
+  for (const t of TABS) {
+    const a = $("nav-" + t);
+    if (!a) continue;
+    a.onclick = (e) => {
+      e.preventDefault();
+      const more = $("nav-more");
+      if (more) more.open = false;
+      showTab(t, true);
+    };
+  }
+  // More closes on a click elsewhere, as a menu does.
+  document.addEventListener("click", (e) => {
+    const more = $("nav-more");
+    if (more && more.open && !more.contains(e.target)) more.open = false;
+  });
   addEventListener("hashchange", () => showTab(location.hash.slice(1), false));
 }
