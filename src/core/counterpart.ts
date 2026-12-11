@@ -150,7 +150,7 @@ import {
   staleWords,
 } from "./handoff/index.js";
 import type { Handoff, HandoffRefusal, HandoffWrite, PlansSince, PointerSince } from "./handoff/index.js";
-import { chapterRungBytes, handoffsListed, standsLadder } from "./handoff/index.js";
+import { chapterRungBytes, handoffsListed, liveHandoffRows, standsLadder } from "./handoff/index.js";
 import type { HandoffListed, LastHereFacts, StandsHandoff, StandsRung, StandsSaid } from "./handoff/index.js";
 import { CLAIM_CHAPTER, askFromStretch, chapterClaims, claimUnwritten, sessionStretch, sessionsHere } from "./coverage/index.js";
 import { DAY_SUMMARY_HELD_EVENT, ELSEWHERE_TITLES_MAX, elsewhereNamedIn, LAST_HERE_LIFE_DAYS, LAST_HERE_NOROOM_EVENT, chaptersBySession, chaptersHere, chaptersOn, chaptersWrittenOn, elsewhereLine, LATER_HERE_TRIED, sinceElsewhereLines, stampWords, todayElsewhereLines, todaySoFarForms, todaySoFarSummaryForms, YESTERDAY_UNDATED_AT_START, yesterdayLine, yesterdayShorter, yesterdaySummaryForms } from "./handoff/last-here.js";
@@ -165,6 +165,8 @@ import { EPISODE_REGROWN_REASON, leftAs } from "./leaving.js";
 import type { LeftAs } from "./leaving.js";
 import {
   BRIEFING_KEY,
+  briefingStale,
+  wakeShown,
   NIGHT_WRITER_MEMORY_MAX,
   NIGHT_WRITER_TOOL,
   PREFACE_RESERVE_BYTES,
@@ -223,6 +225,9 @@ import type {
 import { acceptsReflectedFeeling, keepCore, ownerNames, retireCore } from "./sleep/index.js";
 import { DAYS_END_JOURNAL_SHARE, MERGE_DEPTH, WRITER_JOURNAL_CHARS, WRITER_JOURNAL_SHARE, daySummaries, isOfDay, journalBlockChars } from "./self/writer.js";
 import { chapterSummaries } from "./self/summaries.js";
+import { claimKey, cutSentences, pageClaims } from "./self/page.js";
+import { MENTION_CUT_BODY, MENTION_CUT_REASON, NO_MENTIONS, dropMentions, holdsKey, findMentions, markMentions, pendingKeys, pendingMentions, readMentionItems, recordMentions } from "./self/mentions.js";
+import type { DayTold, MentionItem, Mentions } from "./self/mentions.js";
 import { setDownNote } from "./self/set-down.js";
 import type { SetDownTouched } from "./self/set-down.js";
 import { withNightLine, withTodaySoFar } from "./self/briefing.js";
@@ -702,6 +707,14 @@ export class Counterpart {
       // …and nothing the published wake already lists under "Still open:"
       // (review of #332): one place for an open question.
       listed: () => this.deliveredThreads ?? threadsShown(this.store),
+      // A handoff that mentions a deleted memory, shown without those sentences until the night (DEL1).
+      shown: (h) => {
+        const keys = pendingKeys(this.store).handoffs.get(h.id);
+        if (keys === undefined) return h;
+        const cut = cutSentences(h.body, (x) => keys.has(claimKey(x)));
+        if (cut.cut === 0) return h;
+        return cut.body.trim().length === 0 ? null : { ...h, body: cut.body, bytes: byteLength(cut.body) };
+      },
     });
     this.spans = new SpanBuffer({
       dir: this.store.dir,
@@ -722,6 +735,10 @@ export class Counterpart {
     // them `content-too-short`). Text that was nothing but a credential is
     // refused. A merge hands its originals' links to the merged memory through
     // `associate/`'s retarget, which had no caller until now.
+    // WHAT A STALE BUNDLE IS READ AS (WS1, 2026-12-09): a fresh assembly
+    // with the deny-list, for a reader that names no folder (the dashboard,
+    // the dream), so every gate that fails closed for an unknown reader does.
+    this.self.onStaleWake(() => this.staleAssembly());
     this.dreams = new Dreams({
       store: this.store,
       observer: this.observer,
@@ -732,7 +749,8 @@ export class Counterpart {
           : { ok: true, text: redacted };
       },
       page: () => this.self.page()?.body ?? null,
-      wake: () => this.store.getMeta(BRIEFING_KEY) ?? null,
+      // Through the one read of the bundle (WS1): never the words of a memory held or removed since it was composed.
+      wake: () => this.self.publishedText() ?? null,
       today: () => this.store.today(),
       holds: (at) => meetingDay(this.store, at),
       retarget: (oldId, newId, day) => {
@@ -931,6 +949,13 @@ export class Counterpart {
       this.yesterdayLeftOut = null;
       this.yesterdayKeepsNewest = false;
       let assembled = delivery === undefined ? null : this.assembleWake(delivery, here);
+      // A BUNDLE OLDER THAN A HOLD OR A REMOVAL (WS1) is never delivered as it
+      // is: where the assembly declined (no budget, no date, another
+      // ceiling), it is assembled again under the published room, for this
+      // reader, with the deny-list. Null even so: `Self#wake` reads it
+      // through `publishedText`, which stands the least wake in for it.
+      const relaxed = delivery !== undefined && assembled === null && briefingStale(this.store);
+      if (relaxed) assembled = this.assembleWake(delivery, here, true);
       // THE PUBLISHED BUNDLE DELIVERED AS IT IS (P1, 2026-10-25) takes the
       // same "Might be relevant" read as the assembly: a chapter's summary
       // from a folder this reader may not be shown is taken out. A delivery
@@ -957,7 +982,7 @@ export class Counterpart {
         // The line's own no-room row, as the splice would have left it.
         this.noteLastHereNoRoom(this.yesterdayLeftOut, { budget: this.reportedBudget, was: result.bytes, besideHandoff: false });
         this.yesterdayKeepsNewest = true;
-        const again = this.assembleWake(delivery, here);
+        const again = this.assembleWake(delivery, here, relaxed);
         if (again !== null) {
           assembled = again;
           result = this.self.wake(delivery, again.text);
@@ -968,7 +993,8 @@ export class Counterpart {
       threads = assembled?.kept.threads ?? [];
       assembledHere = assembled !== null;
       // What this delivery listed under "Still open" (the putty): the published bundle's when it went as it was.
-      openShown = delivery === undefined || !result.ok ? [] : assembled !== null ? threads : [...threadsShown(this.store)];
+      // None when the bundle was stale and nothing assembled (WS2): `publishedText` stood the least wake in, which lists none.
+      openShown = delivery === undefined || !result.ok || (relaxed && assembled === null) ? [] : assembled !== null ? threads : [...threadsShown(this.store)];
       withPointer = delivery === undefined ? result : this.addHandoffPointer(result, here);
       // THE PROJECT LINE (lane E, an experiment): last, in what room is left.
       if (delivery !== undefined) withPointer = this.withProjectLine(withPointer, here);
@@ -1074,9 +1100,14 @@ export class Counterpart {
    * published bundle, exactly as before. A damaged published bundle is
    * delivered as found, so its damage stays readable.
    */
-  private assembleWake(delivery: WakeDelivery, here?: WakeHere): BriefingResult | null {
-    const budget = this.reportedBudget;
-    const at = delivery.date;
+  private assembleWake(delivery: WakeDelivery, here?: WakeHere, relaxed = false): BriefingResult | null {
+    // RELAXED (WS1): for a published bundle older than a hold or a removal,
+    // which may not be delivered as it is. The room is the published one
+    // (`WakeShown`: its ceiling and budget), whatever the host reported or
+    // did not, and the date is today's when the delivery named none.
+    const shown = relaxed ? wakeShown(this.store) : null;
+    const budget = relaxed ? (shown?.ceiling ?? null) : this.reportedBudget;
+    const at = delivery.date ?? (relaxed ? this.store.today() : undefined);
     if (budget === null || at === undefined || !isDay(at)) return null;
     const started = performance.now();
     try {
@@ -1131,6 +1162,24 @@ export class Counterpart {
     } catch (err) {
       this.emit("counterpart.wake.assemble.failed", undefined, { code: errCode(err) });
       return null;
+    }
+  }
+
+  /**
+   * A STALE BUNDLE, ASSEMBLED FOR A READER THAT IS NOT A DELIVERY (WS1): the
+   * dashboard's views and the night's dream read the published bundle with no
+   * folder and no date. Today's date, the published room, no folder (so a
+   * gate that fails closed does). Reads only; the delivery state the assembly
+   * leaves is put back, so a read between deliveries changes none of it.
+   */
+  private staleAssembly(): string | null {
+    const left = this.yesterdayLeftOut;
+    const keeps = this.yesterdayKeepsNewest;
+    try {
+      return this.assembleWake({}, undefined, true)?.text ?? null;
+    } finally {
+      this.yesterdayLeftOut = left;
+      this.yesterdayKeepsNewest = keeps;
     }
   }
 
@@ -2519,7 +2568,8 @@ export class Counterpart {
       if (listed.length === 0) return none;
       if (listed.length < mine.length && newest !== null) this.yesterdayLeftOut = newest;
       const zone = this.store.zone();
-      const summaries = chapterSummaries(this.store, listed.map((c) => c.id));
+      // A summary held or removed is not told (WS2).
+      const summaries = chapterSummaries(this.store, listed.map((c) => c.id), { withoutDenied: true });
       const written = (c: ChaptersOnDate): number => walk.get(c.id)?.writtenAt ?? c.createdAt;
       const chapters: TodayChapter[] = [...listed]
         .sort((a, b) => written(a) - written(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
@@ -2955,6 +3005,176 @@ export class Counterpart {
         ...(ctx.day === undefined ? {} : { day: ctx.day }),
       }),
     );
+  }
+
+  // ── a deleted memory's mentions (DEL1, 2026-12-10, `self/mentions.ts`) ──
+
+  /**
+   * WHERE ELSE A DELETED MEMORY IS MENTIONED, found now and recorded (keys and
+   * places, never words), for the delete's answer and the night. `doc` is the
+   * memory's words while they can still be read (a hold, or before the
+   * console's erase); null finds it by its id only. The wake is behind: it
+   * leaves those sentences out from now on. Never throws: what fails finds
+   * nothing.
+   */
+  recordMentionsOf(id: string, doc: { title?: string | null; body: string } | null): Mentions {
+    try {
+      if (this.observer) return NO_MENTIONS;
+      const found = findMentions(this.store, id, doc === null ? null : { title: doc.title ?? null, body: doc.body }, this.self.page(), this.daysTold());
+      const item = recordMentions(this.store, id, found, this.nowFn());
+      if (item !== null) markWakeBehind(this.store, "removal");
+      return found;
+    } catch {
+      return NO_MENTIONS;
+    }
+  }
+
+  /** The page's sentences, as they stand on it, that a delete asked the night to write without. */
+  mentionedOnPage(): string[] {
+    try {
+      const keys = pendingKeys(this.store).page;
+      if (keys.size === 0) return [];
+      const page = this.self.page();
+      return page === null ? [] : pageClaims(page.body).filter((s) => keys.has(claimKey(s)));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * CUT WHAT A DELETED MEMORY'S MENTIONS STILL SAY (DEL1): "remove it now"
+   * (`ids`: that memory) and the night's last word (`night`: every one
+   * waiting, then settled). The page through its own door (`Self#cutPage`),
+   * a chapter summary revised (archived when nothing is left), a handoff
+   * revised (retired when nothing is left). While the memory's words can
+   * still be read the places are looked for again first, so a sentence
+   * written since is found too. Never throws; counts what it cut.
+   */
+  cutMentions(opts: { ids?: readonly string[]; by: "session" | "owner"; night: boolean; session?: string | null }): { items: number; page: number; summaries: number; handoffs: number; settled: number; pageWaits: boolean } {
+    const out = { items: 0, page: 0, summaries: 0, handoffs: 0, settled: 0, pageWaits: false };
+    if (this.observer) return out;
+    try {
+      const want = opts.ids === undefined ? null : new Set(opts.ids);
+      const pending = pendingMentions(this.store).filter((i) => want === null || want.has(i.id));
+      if (pending.length === 0) return out;
+      // Looked for again while the words are there (a hold's window): the record only adds.
+      for (const i of pending) {
+        const doc = this.store.heldProse(i.id);
+        if (doc !== null) recordMentions(this.store, i.id, findMentions(this.store, i.id, { title: doc.title ?? null, body: doc.body }, this.self.page(), this.daysTold()), this.nowFn());
+      }
+      const ids = pending.map((i) => i.id);
+      const items = readMentionItems(this.store).filter((i) => ids.includes(i.id));
+      const reason = "cut: what a deleted memory said";
+      // A PAGE HELD PAST ITS ROOM WAITS TO BE KEPT (`Self#keepHeldPage`, at a
+      // run's end or a later boundary): a cut now would move the page's
+      // version, and the keep would then refuse, losing the night's page. The
+      // page's sentences wait (the wake still leaves them out); the next cut
+      // takes them, after the keep.
+      const pageKeys = new Set(items.flatMap((i) => i.page));
+      out.pageWaits = pageKeys.size > 0 && this.self.heldPageWaiting();
+      if (!out.pageWaits) {
+        const page = this.self.cutPage(pageKeys, { by: opts.by, reason, deniedIds: ids, ...(opts.session === undefined ? {} : { session: opts.session }) });
+        if (page !== null && page.written) out.page = 1;
+      }
+      const merge = (pick: (i: MentionItem) => Readonly<Record<string, readonly string[]>>): Map<string, Set<string>> => {
+        const m = new Map<string, Set<string>>();
+        for (const i of items) for (const [row, ks] of Object.entries(pick(i))) m.set(row, new Set([...(m.get(row) ?? []), ...ks]));
+        return m;
+      };
+      const denied = new Set(this.store.deniedIds());
+      for (const [row, keys] of merge((i) => i.summaries)) {
+        if (denied.has(row) || this.store.row(row)?.archived === 1) continue;
+        try {
+          const body = this.store.readProse(row).body;
+          const cut = cutSentences(body, (x) => keys.has(claimKey(x)));
+          if (cut.cut === 0) continue;
+          const model = this.store.row(row)?.model ?? null;
+          // NOTHING LEFT: the words are blanked before the row is archived, so
+          // an archived summary read by its id says nothing of it.
+          this.store.revise(row, { body: cut.body.trim().length === 0 ? MENTION_CUT_BODY : cut.body, reason, ...(model === null ? {} : { model }) });
+          if (cut.body.trim().length === 0) this.store.archive(row, MENTION_CUT_REASON);
+          out.summaries += 1;
+        } catch {
+          /* one summary that will not read is left as it was */
+        }
+      }
+      for (const [row, keys] of merge((i) => i.handoffs)) {
+        if (denied.has(row)) continue;
+        const live = liveHandoffRows(this.store).find((r) => r.id === row);
+        if (live === undefined) continue;
+        try {
+          const body = this.store.readProse(row).body;
+          const cut = cutSentences(body, (x) => keys.has(claimKey(x)));
+          if (cut.cut === 0) continue;
+          // The words left are still the writing session's: its model stays on the row.
+          const model = this.store.row(row)?.model ?? null;
+          const empty = cut.body.trim().length === 0;
+          this.store.revise(row, { body: empty ? MENTION_CUT_BODY : cut.body, reason, ...(model === null ? {} : { model }) });
+          if (empty) this.retireHandoff(row, { scope: live.scope, ...(opts.session === undefined ? {} : { session: opts.session }) });
+          else markWakeBehind(this.store, "handoff");
+          out.handoffs += 1;
+        } catch {
+          /* one handoff that will not read is left as it was */
+        }
+      }
+      // SETTLED ONLY WHERE NOTHING OF IT IS LEFT: an item is settled when no
+      // place it names still holds one of its sentences — a page that waits,
+      // a revise that threw, a summary that would not read keep it waiting.
+      const settled = new Set<string>();
+      if (opts.night || want !== null) {
+        const page = this.self.page();
+        for (const i of readMentionItems(this.store).filter((x) => ids.includes(x.id))) {
+          const pk = new Set(i.page);
+          const still =
+            (page !== null && (holdsKey(page.body, pk) || (page.short !== null && holdsKey(page.short.body, pk)))) ||
+            Object.entries(i.summaries).some(([row, ks]) => this.placeHolds(row, ks, true)) ||
+            Object.entries(i.handoffs).some(([row, ks]) => this.placeHolds(row, ks, false));
+          if (!still) settled.add(i.id);
+        }
+      }
+      markMentions(this.store, ids, this.nowFn(), settled);
+      out.items = ids.length;
+      out.settled = settled.size;
+      markWakeBehind(this.store, "removal");
+      this.emit("self.mentions.cut", undefined, { items: out.items, page: out.page, summaries: out.summaries, handoffs: out.handoffs, settled: out.settled, pageWaits: out.pageWaits, night: opts.night });
+      return out;
+    } catch {
+      return out;
+    }
+  }
+
+  /** Does this summary or handoff, live and readable, still hold one of `keys`? An unreadable one does, for safety. */
+  private placeHolds(row: string, keys: readonly string[], summary: boolean): boolean {
+    try {
+      const r = this.store.row(row);
+      if (r === undefined || r.archived === 1) return false;
+      if (!summary && liveHandoffRows(this.store).every((h) => h.id !== row)) return false;
+      return holdsKey(this.store.readProse(row).body, new Set(keys));
+    } catch {
+      return true;
+    }
+  }
+
+  /** The day's-end summaries as told (DEL1's day places), most recent first. Never throws. */
+  private daysTold(): DayTold[] {
+    try {
+      // Unhidden: a sentence an earlier delete hid may mention this memory too, and must be recorded as its own.
+      return daySummaries(this.store, { unhidden: true }).map((d) => ({ about: d.about, text: d.text }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** An undo's half (DEL1): the item goes, the wake is whole again. What it was, for the answer. */
+  dropMentionsOf(id: string): MentionItem | null {
+    try {
+      if (this.observer) return null;
+      const gone = dropMentions(this.store, id, this.nowFn());
+      if (gone !== null) markWakeBehind(this.store, "removal");
+      return gone;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -5283,6 +5503,7 @@ export class Counterpart {
       ...(ctx.ownSpanHash === undefined ? {} : { ownSpanHash: ctx.ownSpanHash }),
       ...(ctx.model === undefined ? {} : { model: ctx.model }),
       ...(ctx.facts === undefined ? {} : { facts: ctx.facts }),
+      ...(ctx.saidByUnread === true ? { saidByUnread: true } : {}),
       ...(ctx.tags === undefined ? {} : { tags: ctx.tags }),
       ...(ctx.about === undefined ? {} : { about: ctx.about }),
       ...(ctx.night === true ? { night: true } : {}),
@@ -6004,6 +6225,8 @@ export class Counterpart {
     // that names a memory the night may not read.
     const closed = this.nightClosed;
     const setDownsBack = this.self.setDownsBack(this.self.page()?.body ?? null).filter((t) => !closed.has(t.id) && (t.by_memory === undefined || !closed.has(t.by_memory)));
+    // WHAT A DELETE ASKED TO BE WRITTEN WITHOUT (DEL1): the page's own sentences, by their keys.
+    const forget = this.mentionedOnPage();
     return fitNightWriter(
       (budgetBytes) => this.pageWriterInput({ about: input.about, budgetBytes, max: NIGHT_WRITER_MEMORY_MAX, setDownsBack }),
       (built) => {
@@ -6013,6 +6236,7 @@ export class Counterpart {
           tool: input.tool,
           session: input.session,
           pageInline: true,
+          forget,
           room: reserve === null ? this.self.tunables.PAGE_ROOM_BYTES : reserve.room,
           ...(reserve === null || reserve.held === 0 ? {} : { reserve: { held: reserve.held, full: reserve.full, first: reserve.first } }),
         });
@@ -6377,8 +6601,8 @@ export class Counterpart {
     return depositPart.carryReminder(this, p, sentStatus, writerDay);
   }
 
-  private reminderHolder(target: string): string | null {
-    return depositPart.reminderHolder(this, target);
+  private reminderHolder(target: string, followThread = true): string | null {
+    return depositPart.reminderHolder(this, target, followThread);
   }
 
   private moveReminder(carry: ReminderCarryPlan, successor: string): DepositReminder {

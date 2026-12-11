@@ -52,9 +52,12 @@ import type { PlainReminder } from "../../core/counterpart.js";
 import { newNightRunId } from "../../core/dream/index.js";
 import { DREAM_TUNABLES } from "../../core/dream/tunables.js";
 import { PRONOUN_RULE, coverFinish, meetingHold } from "../../core/onboarding.js";
+import { DATED_ASK_CLAUSE } from "../../core/date-hint.js";
 import type { DreamOffer } from "../../core/dream/index.js";
 import type { BoundaryKind } from "../../core/remember/index.js";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
+import { join } from "node:path";
 
 import { CODE_TAB_ENTRYPOINT, isDesktopScratchWorkspace } from "../hosts.js";
 import { scopeCommand, scopeCommandContext, stanceOfMode } from "../scopes.js";
@@ -71,7 +74,7 @@ import {
   stampSessionOpened,
 } from "../sessions.js";
 import type { SessionRecord } from "../sessions.js";
-import { Lifecycle, codeOf, plainContextLine, plainLine } from "../lifecycle.js";
+import { Lifecycle, codeOf, pauseNoteLine, plainContextLine, plainLine } from "../lifecycle.js";
 import type { LifecycleOptions, PlainLines, SessionInput } from "../lifecycle.js";
 
 import { localDate } from "../../core/time.js";
@@ -85,6 +88,8 @@ import { staleWindowsLine as staleWindowsSaid } from "./stale-windows.js";
 import { upperFirst, windowStep } from "../update-words.js";
 import { heldWakeLine } from "../../core/removal-hold.js";
 import { UPDATE_ROOM_MARGIN, updateLineInputHere, updateNoticeLine, urgentUpdateLine } from "../update-check.js";
+import { projectSlug } from "../transcripts-switch.js";
+import { CHECK_LOG_WAKE_LINE, TRANSCRIPTS_NOTICE, TRANSCRIPTS_NOTICE_KEY, TRANSCRIPTS_OFF_KEY, hostTranscripts, transcriptIndexExists } from "../transcripts-switch.js";
 import { nightRowTimeoutMs, planNightRunner } from "./night-run.js";
 import { NOTHING_OWED_BEFORE_KEY, catchUpOf, catchUpWords, owedBefore } from "./night-catch-up.js";
 import type { NightKind } from "./night-run.js";
@@ -379,6 +384,13 @@ export interface AdapterOptions extends LifecycleOptions {
    * test, an embedder): not known, and those lines name both.
    */
   readonly install?: InstallRoute;
+  /**
+   * Where Claude Code keeps its transcripts (`host-transcripts.ts#claudeCodeProjectsDir`),
+   * resolved by the entry point (P8 lane S). The one-time transcripts notice is
+   * said only where there is something it would read: this folder's directory
+   * there. Absent (a test, an embedder): never said.
+   */
+  readonly projectsDir?: string;
 }
 
 /**
@@ -611,7 +623,7 @@ export function openHereLine(open: readonly { readonly id: string; readonly titl
 export function stopAsk(sessionId: string, chapter: number, open: readonly { readonly id: string; readonly title: string }[] = []): string {
   const here = openHereLine(open);
   return [
-    `${STOP_ASK_OPENER} 1) hand back what caught your attention since you last wrote, one idea each — what you read, what they said, what happened — with the counterparts session_end tool, session: ${sessionId}. \`handoff\` only if work here is unfinished (replaces yours); \`retireHandoff\` others now done, or yours if no \`handoff\`; \`updates\` anything dated or open now done; ${OPEN_MEANS}; ${RATE_CLAUSE}. ${PRONOUN_RULE}`,
+    `${STOP_ASK_OPENER} 1) hand back what caught your attention since you last wrote, one idea each — what you read, what they said, what happened — with the counterparts session_end tool, session: ${sessionId}. \`handoff\` only if work here is unfinished (replaces yours); \`retireHandoff\` others now done, or yours if no \`handoff\`; \`updates\` anything dated or open now done; ${OPEN_MEANS}; ${RATE_CLAUSE}; ${DATED_ASK_CLAUSE}. ${PRONOUN_RULE}`,
     `2) Write chapter ${String(chapter)} with the counterparts chapter tool, session: ${sessionId}.`,
     ...(here === null ? [] : [here]),
   ].join("\n");
@@ -673,6 +685,7 @@ export class ClaudeCodeAdapter extends Lifecycle {
   private readonly nightArgs: readonly string[] | undefined;
   private readonly scopeCommandCtx: ScopeCommandContext | undefined;
   private readonly install: InstallRoute | undefined;
+  private readonly projectsDir: string | undefined;
   /** The anti-loop guard: one hook per session in flight at a time. */
   private readonly inFlight = new Set<string>();
 
@@ -681,6 +694,7 @@ export class ClaudeCodeAdapter extends Lifecycle {
     this.nightArgs = opts.nightArgs;
     this.scopeCommandCtx = opts.scopeCommand;
     this.install = opts.install;
+    this.projectsDir = opts.projectsDir;
   }
 
   // ── session start: the wake ────────────────────────────────────────────────
@@ -829,7 +843,15 @@ export class ClaudeCodeAdapter extends Lifecycle {
       // ROADMAP 10:33): a delete the person didn't ask for must be in front
       // of them while its day runs, and a long chat resumed is where it hides.
       const held = !watched ? null : this.heldLine();
-      const leadLines = [codeTab, stale, urgent, meaning, update, held].filter((l): l is string => l !== null);
+      // CHECK THE LOG BEFORE ADVISING (P8 §4, lane S), above the wake and so
+      // above its Still open: only where a transcript source has been read
+      // here (the index file exists), where a person reads the reply, and only
+      // when it fits under the same room rule as the update lines.
+      const checkLog =
+        resumed || !watched || !transcriptIndexExists(this.counterpart.store.dir)
+          ? null
+          : ((line: string): string | null => (fitsUnder([stale, urgent, meaning, update, held])(line) ? line : null))(CHECK_LOG_WAKE_LINE);
+      const leadLines = [codeTab, stale, urgent, meaning, update, held, checkLog].filter((l): l is string => l !== null);
       // THE FIRST MEETING'S MARKER (2026-10-11), on every session-start wake:
       // the state word only, for the mod, which cannot reach the dashboard
       // before somebody starts it. The store marker beside it (2026-10-12)
@@ -1100,6 +1122,10 @@ export class ClaudeCodeAdapter extends Lifecycle {
    */
   userPromptSubmit(input: HookInput): HookResult {
     return this.guard("user-prompt-submit", input, (out) => {
+      // THE ON-MARKER (PC1, 2026-12-07), first: reaching this line means the
+      // folder is on, so this prompt's stretch may be captured at the next
+      // boundary. A paused or off folder never gets here (`bin/hook.ts`).
+      this.notePrompt(input);
       // LIVENESS AT THE PROMPT TOO (2026-10-01, review of #309). Only a Stop
       // used to refresh the record, so a session idle past `SESSION_TTL_MS`
       // read as dead to the MCP side until its first answer ENDED — and in
@@ -1632,6 +1658,42 @@ export class ClaudeCodeAdapter extends Lifecycle {
   }
 
   /**
+   * THE ONE-TIME TRANSCRIPTS NOTICE (P8 lane S, 2026-12-06): Counterparts reads
+   * this host's transcripts here, and how to turn it off. At the first prompt
+   * a person types, on an npm install whose switch is on, until it is claimed
+   * (`transcripts.ts#TRANSCRIPTS_NOTICE_KEY`, once per store). Until then
+   * nothing reads Claude Code's files. Never throws; any failure is null.
+   */
+  transcriptsNotice(input: HookInput): string | null {
+    if (this.observer || this.install !== "npm" || this.projectsDir === undefined || input.sessionId.length === 0 || !isInteractive(input) || input.nightRun === true) return null;
+    try {
+      if (startedByHost(input.prompt ?? "")) return null;
+      // Only where something would be read: Claude Code keeps this folder's transcripts.
+      if (!existsSync(join(this.projectsDir, projectSlug(input.scope)))) return null;
+      const store = this.counterpart.store;
+      if ((store.getMeta(TRANSCRIPTS_NOTICE_KEY) ?? "").length > 0) return null;
+      const sw = hostTranscripts({ config: this.config, env: process.env, route: this.install, asked: store.getMeta(TRANSCRIPTS_OFF_KEY) });
+      return sw.on ? TRANSCRIPTS_NOTICE : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The transcripts notice went out: claimed once per store, first come. Never throws. */
+  markTranscriptsNotice(input: HookInput): boolean {
+    if (this.observer || input.sessionId.length === 0) return false;
+    try {
+      const at = new Date(this.counterpart.store.now()).toISOString();
+      const set = this.counterpart.store.updateMeta(TRANSCRIPTS_NOTICE_KEY, (current) => (current === undefined || current.length === 0 ? at : undefined));
+      const claimed = set === at;
+      this.emit("adapter.transcripts.notice", { reason: claimed ? "shown" : "already" });
+      return claimed;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Record that the update notice went out — FIRST, before the line is
    * printed, and the line is printed only if this says true. So it is shown
    * once per session, and a mark that will not write is silence rather than
@@ -1830,7 +1892,12 @@ export class ClaudeCodeAdapter extends Lifecycle {
     // server binds itself with, so an ask that omitted it would be an
     // invitation the model has no way to accept on this host — and the
     // chapter number is the STORE's, one past what was written.
-    return chapter === null ? null : stopAsk(input.sessionId, chapter, this.openHere(input.sessionId));
+    if (chapter === null) return null;
+    const ask = stopAsk(input.sessionId, chapter, this.openHere(input.sessionId));
+    // PC2b: the first ask after a resume says memory was paused, once. Taken
+    // only when an ask goes out, so it waits for one and never moves the pacer.
+    const paused = this.takePauseNote(input.sessionId);
+    return paused === null ? ask : `${ask}\n${pauseNoteLine(paused, this.counterpart.store.zone())}`;
   }
 
   /**

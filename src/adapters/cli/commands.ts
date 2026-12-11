@@ -26,6 +26,7 @@
  * `run()` returns an exit code and never calls `process.exit`, so every command
  * is testable against a temp dir with a faked console.
  */
+import { TRANSCRIPTS_FLAG_HELP, transcriptsCommand } from "./commands-transcripts.js";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { localDate } from "../../core/time.js";
 import { homedir } from "node:os";
@@ -217,6 +218,9 @@ export const COMMANDS = [
   // The old-claims era (2026-10-10): is it on, how many memories it reads at
   // their default, and the switch. Reads under observer; the switch refuses.
   "claims-era",
+  // Claude Code's own transcripts, read for search (P8 lane S): the switch,
+  // the counts, and the search copy's drop. `commands-transcripts.ts`.
+  "transcripts",
   "rebrief",
   "probe-oq4",
   // Constitution 11's last sentence as a command: which mechanisms fired this
@@ -572,7 +576,9 @@ export const COMMAND_FLAGS: Record<Command, readonly string[]> = {
   // only be chased in the buffer by matching its body, and matching a body
   // across every project on the machine is how one removal reaches into work
   // nobody named. The dry run lists what it WOULD match; this flag performs it.
-  remove: ["confirm", "reason", "strike-by-content-across-scopes", "echo-scan"],
+  // `--now` (DEL1): "remove it now" — also cut the sentences that mention it
+  // from the page, chapter summaries and handoffs at once, not tonight.
+  remove: ["confirm", "reason", "strike-by-content-across-scopes", "echo-scan", "now"],
   // `--yes` is the door for anything that cannot be asked — a script, the
   // dashboard (which asks in the browser first).
   delete: ["yes"],
@@ -585,6 +591,7 @@ export const COMMAND_FLAGS: Record<Command, readonly string[]> = {
   // behavior you are getting must not be refused as unknown.
   "repair-merged-beliefs": ["apply", "dry-run"],
   "claims-era": ["on", "off"],
+  transcripts: ["on", "off", "drop"],
   // `--config` belongs to the two commands that READ or WRITE a host
   // configuration, and to no others. Declaring it everywhere would say the
   // console takes it for `note` or `recall`, which read no config at all — the
@@ -685,6 +692,8 @@ export const COMMAND_BLURB: Record<Command, string> = {
     "Put back beliefs and current-state rows the nightly dedup pass archived as duplicates of an ordinary memory. Dry run unless --apply. --apply requires --dir.",
   "claims-era":
     "The old-claims era: memories written before this build reached the store are read by the curve at today's default for what they are about (work, the world, me, the owner or us). A default the old build filled in reads at today's, higher or lower; a claim made under the old field text reads at it only when that is lower, and the core, memories about the owner or us, said by the owner, protected, and dated ones still ahead or repeating keep their claim. No claim is rewritten. With no flags it says whether the era is on, since when, and how many memories it reads lower and higher; --off reads every claim as stored again (a memory let go at the floor meanwhile stays archived, readable by id), --on puts the same cutoff back. Reading works under observer; the switch refuses there.",
+  transcripts:
+    "Claude Code's own transcripts, read on this computer so your Claude can search what past sessions said (the npm install reads them, for folders this memory already holds; the plugin never does). With no flags it says whether they are read and what the search index holds; --off stops reading them, --on reads them again, --drop deletes the search index (it is rebuilt from what is still there).",
   rebrief: "Re-render and republish the wake bundle NOW, through the boundary's own renderer.",
   "probe-oq4":
     "The OQ4 probe: footnotes delivered vs. later expanded, by calendar date, from recall.decision and recall.credit rows, then recall's hit rate — of what it showed, how much a reply expanded or quoted, loud, footnoted and pointer. On a store with session arms on (\"sessionArms\": true in the configuration), a table by arm for each measured change. Read-only.",
@@ -838,6 +847,7 @@ const FLAG_HELP: Record<string, string> = {
     "for a memory whose provenance records no project: chase its words through EVERY project's capture buffer (an exact jot, never a substring). Look at what the dry run lists first",
   "echo-scan":
     "how many episodes the journal-echo check reads before it stops and says so (default 2000)",
+  now: "also cut the sentences that mention it from my page, chapter summaries and handoffs at once, instead of the night rewriting them",
   rebuild: "drop and rebuild the cache instead of counting it",
   "drop-vectors": "let the rebuild lose vectors this console has no embedder to recompute",
   "prune-index": "take the archived and superseded rows out of the text index, keeping the embeddings",
@@ -1109,6 +1119,8 @@ export function commandHelp(command: Command): string {
                   ? CORE_FLAG_HELP
                   : command === "claims-era"
                     ? CLAIMS_ERA_FLAG_HELP
+                  : command === "transcripts"
+                    ? TRANSCRIPTS_FLAG_HELP
                   : command === "settle"
                     ? SETTLE_FLAG_HELP
                     : command === "about"
@@ -1820,6 +1832,8 @@ export async function run(argv: readonly string[], opts: RunOptions): Promise<nu
         return coreCommand(dir, io, parsed, observer, typeof parsed.flags["dir"] === "string");
       case "claims-era":
         return claimsEraCommand(dir, io, parsed, observer, typeof parsed.flags["dir"] === "string");
+      case "transcripts":
+        return transcriptsCommand(dir, io, parsed, observer, typeof parsed.flags["dir"] === "string", env);
       case "settle":
         return settleCommand(dir, io, parsed, observer, typeof parsed.flags["dir"] === "string");
       case "about":

@@ -44,11 +44,12 @@ var BASE = new URL("../", new URL("./shared/api.js", import.meta.url).href).path
 function apiUrl(path) {
   return BASE + String(path).replace(/^\//, "");
 }
-async function api(path) {
-  let res = await fetch(apiUrl(path), { headers: { accept: "application/json" } });
+async function api(path, opts) {
+  const init = { headers: { accept: "application/json" }, ...opts && opts.signal ? { signal: opts.signal } : {} };
+  let res = await fetch(apiUrl(path), init);
   for (let wait = 200;res.status === 429 && wait <= 3200; wait *= 2) {
     await new Promise((r) => setTimeout(r, wait));
-    res = await fetch(apiUrl(path), { headers: { accept: "application/json" } });
+    res = await fetch(apiUrl(path), init);
   }
   const body = await res.json();
   if (!res.ok) {
@@ -121,7 +122,7 @@ function mountModal() {
 onDo("close-modal", () => closeModal());
 
 // src/adapters/dashboard/web/shared/state.js
-var tabs = { current: "home", loaded: {} };
+var tabs = { current: "home", loaded: {}, stale: {} };
 var live = { lastSeq: 0, fingerprint: null };
 
 // src/adapters/dashboard/web/mechanisms/salience/index.js
@@ -2132,12 +2133,26 @@ async function removeMemory(btn) {
   show(resultHtml({ out: ["removing…"] }));
   const r = await act("remove", { id, confirm: typed });
   show(resultHtml(r));
+  if (r && r.ok && out && JSON.stringify(r).includes("--now")) {
+    out.insertAdjacentHTML("beforeend", `<button class='copy act-danger' data-id="` + esc(id) + '" data-do="cut-mentions">cut those sentences now</button>');
+  }
+  if (r && r.ok)
+    window.dispatchEvent(new CustomEvent("counterparts:changed"));
+}
+async function cutMentions(btn) {
+  const id = btn.dataset.id || "";
+  const out = document.getElementById("remove-out");
+  btn.disabled = true;
+  const r = await act("remove", { id, now: true });
+  if (out)
+    out.innerHTML = resultHtml(r);
   if (r && r.ok)
     window.dispatchEvent(new CustomEvent("counterparts:changed"));
 }
 onDo("open-memory", (el) => openMemory(el.getAttribute("data-id") || ""));
 onDo("copy-id", (el) => copyId(el));
 onDo("remove-memory", (el) => removeMemory(el));
+onDo("cut-mentions", (el) => cutMentions(el));
 onDo("mark-about", (el) => markAbout(el));
 window.openMemory = openMemory;
 window.copyId = copyId;
@@ -5648,46 +5663,80 @@ var TABS = PAGES.map((p) => p.name);
 var PAGE2 = Object.fromEntries(PAGES.map((p) => [p.name, p]));
 
 // src/adapters/dashboard/web/shell/pulse.js
+var polling = false;
 async function poll() {
+  if (polling)
+    return;
+  polling = true;
+  try {
+    await pollOnce();
+    await refreshShown();
+  } finally {
+    polling = false;
+  }
+}
+var PULSE_TIMEOUT_MS = 20000;
+var pulseApi = (path) => api(path, { signal: AbortSignal.timeout(PULSE_TIMEOUT_MS) });
+async function pollOnce() {
   let d;
   try {
-    d = await api("/api/activity?limit=40&sinceSeq=" + live.lastSeq);
+    d = await pulseApi("/api/activity?limit=40&sinceSeq=" + live.lastSeq);
   } catch (e) {
     return;
   }
   let meta2 = null;
   try {
-    meta2 = await api("/api/meta");
+    meta2 = await pulseApi("/api/meta");
   } catch (e) {}
   const deposited = meta2 !== null && live.fingerprint !== null && (meta2.rows !== live.fingerprint.rows || meta2.day !== live.fingerprint.day);
   if (meta2 !== null)
     live.fingerprint = { rows: meta2.rows, day: meta2.day };
   if (d.lastSeq > live.lastSeq) {
     live.lastSeq = d.lastSeq;
-    refreshCounters(meta2);
+    const refreshed = refreshCounters(meta2);
     const fresh = d.events.slice().reverse();
     for (const page of PAGES)
       if (page.onEvents)
         page.onEvents(fresh);
     prependToLiveFeeds(fresh);
+    await refreshed;
   } else if (deposited) {
-    refreshCounters(meta2);
+    const refreshed = refreshCounters(meta2);
     for (const page of PAGES)
       if (page.onDeposit)
         page.onDeposit();
+    await refreshed;
   }
 }
 async function refreshCounters(meta2) {
   try {
-    const m = meta2 ?? await api("/api/meta");
+    const m = meta2 ?? await pulseApi("/api/meta");
     live.fingerprint = { rows: m.rows, day: m.day };
   } catch (e) {}
   for (const page of PAGES) {
     if (!page.refresh || !tabs.loaded[page.name])
       continue;
-    try {
-      await page.refresh();
-    } catch (e) {}
+    tabs.stale[page.name] = true;
+  }
+  await refreshShown();
+}
+async function refreshShown() {
+  if (document.hidden)
+    return;
+  const page = PAGES.find((p) => p.name === tabs.current);
+  if (!page || !page.refresh || !tabs.stale[page.name])
+    return;
+  tabs.stale[page.name] = false;
+  let timer;
+  const deadline = new Promise((_, fail2) => {
+    timer = setTimeout(() => fail2(new Error("refresh timed out")), PULSE_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([page.refresh(), deadline]);
+  } catch (e) {
+    tabs.stale[page.name] = true;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -5726,8 +5775,12 @@ function showTab(hash, push) {
   if (!tabs.loaded[name]) {
     tabs.loaded[name] = true;
     drawn2 = page.render();
-  } else if (page.show)
-    drawn2 = page.show();
+  } else {
+    if (page.show)
+      drawn2 = page.show();
+    if (tabs.stale[name])
+      refreshShown();
+  }
   if (page.route && (route.anchor || [...route.params].length)) {
     Promise.resolve(drawn2).then(() => page.route({ anchor: route.anchor, params: route.params }));
   }
@@ -5880,6 +5933,11 @@ function noStoreYet() {
     addEventListener("visibilitychange", () => {
       if (!document.hidden)
         poll();
+    });
+  else
+    addEventListener("visibilitychange", () => {
+      if (!document.hidden)
+        refreshShown();
     });
   document.documentElement.dataset.loaded = "1";
 })();

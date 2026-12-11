@@ -8,6 +8,7 @@ import type { NewerStoreInput } from "../update-words.js";
 import { RECALL_MAX_IDS } from "./deliberate.js";
 import type { DreamBundle } from "../../core/dream/index.js";
 import { PRONOUN_RULE } from "../../core/onboarding.js";
+import { DATED_ASK_CLAUSE } from "../../core/date-hint.js";
 import { NO_PAGE_VERSION, pageRoomNote } from "../../core/self/index.js";
 import type { PageRevision } from "../../core/self/index.js";
 
@@ -21,7 +22,7 @@ export const SERVER_NAME = "counterparts";
  * host decides whether to trust what follows. Read from a constant rather than
  * from disk so the server opens no file to answer its first message.
  */
-export const SERVER_VERSION = "0.4.7";
+export const SERVER_VERSION = "0.4.8";
 
 /**
  * THE ONE LINE EVERY TOOL ANSWERS WITH when the store on disk is a schema AHEAD
@@ -193,7 +194,7 @@ export const RATE_ASK_CLAUSE = "`rated` 0–3 each footnote shown since you last
 
 /** The write-up ask a Desktop tool result carries once the session is due one. */
 export function desktopWriteUpAsk(session: string): string {
-  return `Counterparts: this chat has gone on a while since it was last written up. At a natural pause, hand back what caught your attention, one idea each, with session_end (session: ${session}; memories: [] only if nothing held your attention; \`updates\` anything dated or open now done; ${RATE_ASK_CLAUSE}), and add a chapter with the chapter tool (session: ${session}) if the chat was about something. ${PRONOUN_RULE}`;
+  return `Counterparts: this chat has gone on a while since it was last written up. At a natural pause, hand back what caught your attention, one idea each, with session_end (session: ${session}; memories: [] only if nothing held your attention; \`updates\` anything dated or open now done; ${RATE_ASK_CLAUSE}; ${DATED_ASK_CLAUSE}), and add a chapter with the chapter tool (session: ${session}) if the chat was about something. ${PRONOUN_RULE}`;
 }
 
 /** The kind enum, for a refusal that names it (session_end). Derived from
@@ -419,6 +420,14 @@ export function claudeAiNightLine(p: { readonly session: string; readonly settin
     `If they say yes (or "dream"), ${start}. If they say not today, call the dream tool with phase "decline", session: ${p.session}. If they say to just do it each day, call phase "setting", session: ${p.session}, value: "auto", then run it the same way. If "no dreams", value: "off".`
   );
 }
+
+/**
+ * THE NIGHT, FOR A CLIENT THAT CAN'T RUN IT IN ITS CHAT (GW1, 2026-12-05;
+ * `hosts.ts#NO_NIGHT_CHAIN_CLIENTS`): one plain line, on auto or ask (off says nothing), in the
+ * place `claudeAiNightLine` would go. It tells nobody to call anything, and the
+ * day stays unclaimed, so another host's first chat today still runs the night.
+ */
+export const NO_CHAIN_NIGHT_LINE = "Last night's memory sorting will run the next time you use Counterparts in claude.ai or ChatGPT.";
 
 /**
  * THE WORDS A HOOKLESS CHAT HOST'S RESULTS SAY ABOUT IT, by host. Desktop's

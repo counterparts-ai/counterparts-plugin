@@ -49,7 +49,7 @@
  * resolution, upstream, and this file does not write a second one.
  */
 import { TUNABLES as PHYSICS, clampSalienceAtSeam, defaultClaimFor } from "./physics/index.js";
-import { CUE_MODE_META, DATE_FROM_META, RECURRING_META } from "./prospective/index.js";
+import { CUE_MODE_META, DATE_FROM_META, RECURRING_META, QUIETED_SAID_BY_META } from "./prospective/index.js";
 import type { Proposal } from "./remember/index.js";
 import { OWN_PLUMBING_META_KEY } from "./remember/own-plumbing.js";
 import { HOST_META_KEY, READER_FEELINGS_META_KEY, READER_SAID_BY_META_KEY, READER_SELF_META_KEY, READER_US_META_KEY } from "./reader-note.js";
@@ -81,6 +81,14 @@ export const THREAD_CLOSED_BY_META_KEY = "threadClosedBy";
  * reflection's id. The reflection may still ask about it, never close it again.
  */
 export const THREAD_REOPENED_BY_META_KEY = "threadReopenedBy";
+/**
+ * WHERE AN OPEN THREAD MOVED (UR1 fix round, 2026-12-06): the memory a write
+ * carried it on to (`counterpart-deposit.ts#closeThread`, `unresolved: true`
+ * sent or carried), set on the old row beside its cleared flag, as a reminder's
+ * `dateMovedTo`. Only these pointers are walked to find where a thread lives
+ * now (`threadHeadOf`): a settle or a later, different question is not one.
+ */
+export const THREAD_MOVED_TO_META_KEY = "threadMovedTo";
 
 /** Structurally `Self.noteSelfConfirmation` — this file imports no class. */
 export interface FreezeSeam {
@@ -271,6 +279,8 @@ export function mintProposal(store: Store, proposal: Proposal, opts: MintOptions
   // PLAIN OR QUIET rides the meta bag beside its date (2026-09-26, no schema
   // bump), under the key its one reader owns.
   if (proposal.eventDate !== null && proposal.remind !== null) meta[CUE_MODE_META] = proposal.remind;
+  // QUIETED BY WHO SAID IT (P8 lane H): the mark the "unconfirmed" label reads.
+  if (proposal.eventDate !== null && proposal.remindQuieted === true) meta[QUIETED_SAID_BY_META] = true;
   // HOW OFTEN IT COMES ROUND (2026-10-09), in the same bag for the same
   // reason: no schema bump. Only beside a day — intake refuses it on anything
   // else, and a carried one that no longer fits was dropped by the carry.

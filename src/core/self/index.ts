@@ -118,7 +118,7 @@ import type {
   Resolved,
   SentinelReading,
 } from "./briefing.js";
-import { dayLineForReader, hintsForReader } from "./briefing.js";
+import { bareWake, dayLineForReader, hintsForReader } from "./briefing.js";
 import {
   PAGE_META_BY,
   PAGE_META_REASON,
@@ -210,7 +210,8 @@ import { calendarDate } from "./calendar.js";
 import { daySpan, isDay, yearOf } from "../time.js";
 import { markWakeBehind } from "./behind.js";
 import { recordSetDowns, setDownsTouched } from "./set-down.js";
-import { PAGE_CORE_HEADING, claimKey, coreBytes, coreClaims } from "./page.js";
+import { PAGE_CORE_HEADING, claimKey, coreBytes, coreClaims, cutSentences, pageClaims } from "./page.js";
+import { pendingKeys } from "./mentions.js";
 import type { SetDownNamed, SetDownRecord, SetDownTouched } from "./set-down.js";
 import { STORY_RESERVE, STORY_RESERVE_BASE_KEY, STORY_RESERVE_BASE_LINES_KEY, STORY_RESERVE_BASE_ON_KEY, STORY_RESERVE_ENTERED_MAX, STORY_RESERVE_EVENT, STORY_RESERVE_LAST_ON_KEY, STORY_RESERVE_STALE_DAYS, calendarDaysBetween, nominatedIds, storyHeadStart, storyReserveRoom } from "./stories.js";
 import { pairOrder, standingOf, unsettledAmong } from "../recall/standing.js";
@@ -247,6 +248,71 @@ export interface SelfEvent {
  * INTERFACE-GAPS #4 records the store-owned render file this should become.
  */
 export const BRIEFING_KEY = "self.briefing";
+
+/**
+ * WHAT THE REMOVAL RECORD SAID WHEN THE PUBLISHED BUNDLE WAS COMPOSED (WS1,
+ * 2026-12-09): `Store#removalSeq`, read before the compose and written in the
+ * publish's one transaction, with the bundle's hash since WS2 (`removalStamp`). A chat's delete (the hold), the owner's removal
+ * and the sweep's erase all write the removal record and nothing else, and the
+ * bundle is a frozen copy composed before them: without this a reader of the
+ * published bundle (the dashboard, a delivery that cannot assemble, the
+ * night's dream) got a held memory's words until the next publish, which no
+ * removal asked for. `briefingStale` compares; `Self#publishedText` is the
+ * one read of the bundle that honours it.
+ */
+export const BRIEFING_REMOVALS_KEY = "self.briefing.removals";
+
+/** The stamp's form (WS2): the removal record's newest row at the compose, and the hash of the bundle it was written with. */
+const STAMP = /^(\d+):([0-9a-f]+)$/;
+
+/** The stamp a publish writes beside its bundle (WS2): `briefingStale` reads it back. */
+export function removalStamp(seq: number, bundleHash: string): string {
+  return `${String(seq)}:${bundleHash}`;
+}
+
+/** The last resort when a stale bundle has nothing fresher to stand in for it (WS1). */
+export const STALE_WAKE_LINE =
+  "The wake is being composed again because a memory was deleted; recall still reaches everything else.";
+
+/**
+ * IS THE PUBLISHED BUNDLE OLDER THAN A DENIAL (WS1)? True when an id is denied
+ * now (`Store#deniedIds`: held or taken dark) that was not when the bundle was
+ * composed, so its words may be in the bundle. A bundle with no stamp (an older
+ * build's) is stale when anything at all is denied. A release is not a denial:
+ * a bundle that left a memory out while it was held stays good. Reads only;
+ * a store that will not answer is stale (fail closed).
+ */
+export function briefingStale(store: Pick<Store, "getMeta" | "removalSeq" | "deniedIds" | "deniedIdsAsOf">): boolean {
+  return bundleAsRead(store).stale;
+}
+
+/**
+ * THE BUNDLE AND WHETHER IT IS STALE, FROM ONE READ OF EACH (WS2): the stamp
+ * first, then the bundle, and the bundle judged is the bundle returned — read
+ * twice, a bundle an older build wrote between the reads would be served on
+ * the first one's verdict. `Self#publishedText` serves `bundle`.
+ */
+export function bundleAsRead(store: Pick<Store, "getMeta" | "removalSeq" | "deniedIds" | "deniedIdsAsOf">): { stale: boolean; bundle: string | undefined } {
+  let bundle: string | undefined;
+  try {
+    // THE STAMP SPEAKS FOR ONE BUNDLE (WS2, 2026-12-09): `<seq>:<hash>`, the
+    // hash of the bundle it was written with. A bundle written without it (an
+    // older build's process, after this one's republish) has no stamp of its
+    // own, whatever the key holds; so does a stamp in WS1's bare-seq form.
+    const raw = store.getMeta(BRIEFING_REMOVALS_KEY);
+    bundle = store.getMeta(BRIEFING_KEY);
+    const m = raw === undefined ? null : STAMP.exec(raw);
+    const stamp = m === null || m[2] !== hashText(bundle ?? "") ? null : Number(m[1]);
+    if (stamp !== null && stamp >= store.removalSeq()) return { stale: false, bundle };
+    const denied = store.deniedIds();
+    if (denied.length === 0) return { stale: false, bundle };
+    const before = new Set(stamp === null ? [] : store.deniedIdsAsOf(stamp));
+    return { stale: denied.some((id) => !before.has(id)), bundle };
+  } catch {
+    // A store that will not answer is stale (fail closed).
+    return { stale: true, bundle };
+  }
+}
 
 /**
  * THE IDS THE PUBLISHED BUNDLE LISTS UNDER "Still open:" (review of #332,
@@ -1128,6 +1194,8 @@ export class Self {
   /** Observer-only state that may never be deposited (observer-mode G3/G6). */
   private readonly volatileState = new Map<string, EpisodeState>();
   private readonly volatileCounts = new Map<string, number>();
+  /** What a stale published bundle is read as (WS1, `onStaleWake`), or null. */
+  private staleWake: (() => string | null) | null = null;
 
   constructor(opts: SelfOptions) {
     this.store = opts.store;
@@ -1141,6 +1209,85 @@ export class Self {
     this.now = opts.now ?? (() => Date.now());
     this.zone = opts.zone;
     this.storyReserveOn = opts.storyReserve === true;
+  }
+
+  /**
+   * WHAT A STALE BUNDLE IS READ AS (WS1): the root's fresh assembly
+   * (`Counterpart#assembleWake`, relaxed, with the deny-list), installed by
+   * the one object that holds what an assembly reads. Null from it, or none
+   * installed, and the reader gets `minimalWake`.
+   */
+  onStaleWake(fn: (() => string | null) | null): void {
+    this.staleWake = fn;
+  }
+
+  /**
+   * THE PUBLISHED BUNDLE, AS A READER MAY HAVE IT (WS1, 2026-12-09) — the one
+   * read of `BRIEFING_KEY` every reader goes through: `wake` (the dashboard's
+   * views, a delivery that could not assemble) and the night's dream.
+   *
+   * A bundle composed before a memory was held or removed (`briefingStale`) is
+   * never handed out: in its place, a fresh assembly with the deny-list
+   * (`onStaleWake`); failing that, `minimalWake` — the frame and the page,
+   * a whole bundle with its sentinel, never a blank and never the bootstrap
+   * line. Absent or empty is returned as it is, so `wake` still tells those
+   * apart. Writes nothing; a ring event says it was stale and what replaced it.
+   */
+  publishedText(): string | undefined {
+    // THE STAMP FIRST, THEN THE BUNDLE (review of WS1): read the other way
+    // round, a hold and its republish committing between the two reads would
+    // pair the old words with the new stamp and serve them as current. This
+    // way a republish in between only hands over the newer bundle.
+    // One read of each (WS2): the bundle judged is the bundle served.
+    const { stale, bundle: raw } = bundleAsRead(this.store);
+    if (raw === undefined || raw.length === 0 || !stale) return raw;
+    let fresh: string | null = null;
+    try {
+      fresh = this.staleWake?.() ?? null;
+    } catch {
+      fresh = null;
+    }
+    if (fresh !== null && fresh.length > 0) {
+      this.emit("self.wake.stale", undefined, { served: "assembled", bytes: byteLength(fresh) });
+      return fresh;
+    }
+    let minimal: string;
+    let line = false;
+    try {
+      minimal = this.minimalWake(raw);
+    } catch {
+      // Not even the frame composed: one plain line that says why, never the
+      // stale words and never the bootstrap line over a full store.
+      minimal = bareWake(this.safeDay(), STALE_WAKE_LINE);
+      line = true;
+    }
+    this.emit("self.wake.stale", undefined, { served: line ? "line" : "minimal", bytes: byteLength(minimal) });
+    return minimal;
+  }
+
+  /** The lived day, or 0 when the store will not say (the last stand-in's sentinel only). */
+  private safeDay(): number {
+    try {
+      return this.store.livedDay();
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * THE LEAST WAKE (WS1): the composition with every lane empty — the frame,
+   * the page on the rung its room allows, the sentinel — under the published
+   * room (`WakeShown.budget`, else the stale bundle's own size). What a reader
+   * gets when a bundle is stale and nothing fresher can be assembled: it names
+   * no memory, so it names no removed one. Reads only.
+   */
+  minimalWake(stale: string): string {
+    const shown = wakeShown(this.store);
+    const empty: Lanes = { identity: [], craft: [], threads: [], hints: [], horizon: [] };
+    return this.composeLanes(empty, new Map(), new Map(), {
+      day: this.store.livedDay(),
+      budgetBytes: shown?.budget ?? byteLength(stale),
+    }).text;
   }
 
   /**
@@ -2007,6 +2154,72 @@ export class Self {
   }
 
   /**
+   * THE PAGE AS THE WAKE SHOWS IT (DEL1, 2026-12-10): the page, less the
+   * sentences that mention a deleted memory the night has not yet rewritten
+   * around (`mentions.ts#pendingKeys`), its short version too. The stored page
+   * is untouched: it waits for the night, or "remove it now". An undo takes
+   * the item away, and the page is whole again. Pure.
+   */
+  wakePage(): SelfPage | null {
+    const page = this.page();
+    if (page === null) return null;
+    const keys = pendingKeys(this.store).page;
+    if (keys.size === 0) return page;
+    const drop = (s: string): boolean => keys.has(claimKey(s));
+    const body = cutSentences(page.body, drop);
+    const short = page.short === null ? null : cutSentences(page.short.body, drop);
+    if (body.cut === 0 && (short === null || short.cut === 0)) return page;
+    return {
+      ...page,
+      body: body.body,
+      bytes: byteLength(body.body),
+      short: page.short === null || short === null ? null : short.body.trim().length === 0 ? null : { body: short.body, bytes: byteLength(short.body) },
+    };
+  }
+
+  /**
+   * "REMOVE IT NOW", AND THE NIGHT'S LAST WORD (DEL1, 2026-12-10): the page
+   * written again without the sentences whose keys are given, through the
+   * page's own door (`revisePage`) — its gates, its version, its trace carried
+   * for the sentences that stay, less `deniedId`. `by` is the door the cut
+   * came through: the chat's is `session`, the console's and the night's
+   * `owner` (a cut no model wrote, on the person's word; neither is a held
+   * door, so the lane split and the set-downs leave it alone). Null when no
+   * such sentence is on the page.
+   */
+  cutPage(keys: ReadonlySet<string>, opts: { by: "session" | "owner"; reason: string; deniedIds: readonly string[]; session?: string | null }): PageRevision | null {
+    const page = this.page();
+    if (page === null || keys.size === 0) return null;
+    const drop = (s: string): boolean => keys.has(claimKey(s));
+    const body = cutSentences(page.body, drop);
+    const short = page.short === null ? null : cutSentences(page.short.body, drop);
+    if (body.cut === 0 && (short === null || short.cut === 0)) return null;
+    let trace: TraceInput | undefined;
+    try {
+      const row = findPageRow(this.store);
+      const stored = row === null ? null : storedTraceOf(this.store.readProse(row).meta, page.body);
+      if (stored !== null) {
+        const gone = new Set(opts.deniedIds);
+        const t = inputOf(stored);
+        trace = { cites: t.cites.filter((c) => !gone.has(c)), claims: t.claims === null || t.claims === undefined ? null : t.claims.map((c) => ({ ...c, cites: c.cites.filter((x) => !gone.has(x)) })) };
+      }
+    } catch {
+      trace = undefined;
+    }
+    // A PAGE LEFT WITH NO SENTENCE IS NEVER WRITTEN, NOR CLEARED: the cut
+    // waits (the wake leaves those sentences out), and the night's writer
+    // writes the page again around them.
+    if (pageClaims(body.body).length === 0) return null;
+    return this.revisePage(body.body, {
+      by: opts.by,
+      reason: opts.reason,
+      ...(opts.session === undefined ? {} : { session: opts.session }),
+      ...(trace === undefined ? {} : { trace }),
+      ...(short === null || short.body.trim().length === 0 ? {} : { short: short.body }),
+    });
+  }
+
+  /**
    * Has the page gone unrevised longer than the tunable allows? CALENDAR days,
    * against the store's own clock — the lived clock has run seven days across
    * fifteen calendar ones on the owner's store, so a lived window would report a
@@ -2238,6 +2451,22 @@ export class Self {
   }
 
   /** The held pages on refusal rows written at or after `since`, newest first. Never throws. */
+  /**
+   * IS A PAGE HELD PAST ITS ROOM STILL WAITING TO BE KEPT (DEL1)? The newest
+   * hold of the last `PAGE_HELD_KEEP_MS`, held against the version that still
+   * stands: exactly what `keepHeldPage` would keep. Never throws.
+   */
+  heldPageWaiting(): boolean {
+    if (!this.tunables.PAGE_HELD_TO_ROOM) return false;
+    try {
+      const held = this.heldSince(this.store.now() - PAGE_HELD_KEEP_MS)[0];
+      if (held === undefined) return false;
+      return (readSelfPage(this.store)?.version ?? NO_PAGE_VERSION) === held.at;
+    } catch {
+      return false;
+    }
+  }
+
   private heldSince(since: number): HeldDraft[] {
     const out: HeldDraft[] = [];
     try {
@@ -2764,6 +2993,7 @@ export class Self {
           day,
           pageId: id,
           claim: defaultClaimFor({ about: "me", kind: "self" }).claim,
+          skip: pendingKeys(this.store).page,
           ...(opts.model === undefined ? {} : { model: opts.model }),
         });
         if (setDown.ids.length > 0 || setDown.back.length > 0) {
@@ -3101,7 +3331,7 @@ export class Self {
    * is read (`build`, `briefing.ts#ROOM_ORDER`).
    */
   private pageBlock(budgetBytes: number, lend = 0, below?: PageRung, shortPastRoom: boolean = this.tunables.PAGE_SHORT_PAST_ROOM): { block: PageBlock | typeof NO_ROOM | null; took: number } {
-    const page = this.page();
+    const page = this.wakePage();
     if (page === null) return { block: null, took: 0 };
     const dateline = pageDateline(
       page.revisedOn,
@@ -3170,6 +3400,10 @@ export class Self {
    */
   boundary(req: BoundaryRequest): BoundaryResult {
     if (req.identityCore !== undefined) this.ensureIdentityCore(req.identityCore);
+    // THE REMOVAL RECORD AS THIS COMPOSE SAW IT (WS1), read BEFORE it: a hold
+    // that lands while the lanes are read is past the stamp, so the bundle
+    // that may still carry its words reads as stale (`briefingStale`).
+    const removals = this.store.removalSeq();
     const { briefing, lanes } = this.buildWithLanes(req);
     const schema = schemaBytes(this.store, req.day, this.tunables);
     const hash = hashText(briefing.text);
@@ -3271,6 +3505,7 @@ export class Self {
       [BRIEFING_KEY, briefing.text],
       [THREADS_SHOWN_KEY, JSON.stringify(briefing.kept.threads)],
       [WAKE_SHOWN_KEY, JSON.stringify(shownRecord(briefing, lanes, req, hash))],
+      [BRIEFING_REMOVALS_KEY, removalStamp(removals, hash)],
     ]);
     // The rotation's memory: the identity ids this bundle KEPT, stamped with
     // the day. Kept, not ranked — an element the budget trimmed did not render
@@ -3376,7 +3611,7 @@ export class Self {
   wake(delivery?: WakeDelivery, assembled?: string, hintKeptOut?: (id: string) => boolean, dayForms?: () => readonly string[]): WakeResult {
     // A wake ASSEMBLED at session start (`assemble`, 2026-10-10) is delivered
     // in place of the published one, with the same preface and tense.
-    let raw = assembled ?? this.store.getMeta(BRIEFING_KEY);
+    let raw = assembled ?? this.publishedText();
     // THE PUBLISHED BUNDLE, FOR THIS READER (P1): its hints were chosen
     // store-wide; what this reader may not be shown is taken out before the
     // preface, matched to its lines by the record published beside it when

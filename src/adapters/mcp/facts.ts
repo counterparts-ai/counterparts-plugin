@@ -60,6 +60,24 @@
  *     the session the wake's "Last here" names (else the newest here), and its
  *     own rows lead.
  *
+ * WHERE A TIME STOPS FILTERING (P1, 2026-12-10, from the BEAM loss read;
+ * lightly held, revisit after the re-run): a window that holds at most
+ * `FACTS_THIN_INSIDE` match with `FACTS_THIN_OUTSIDE` or more outside, or a
+ * bare clock (`TimeAsk.bareClock`, read as today) that holds none with any
+ * outside, filters nothing: its matches lead and the rest follow by match, the
+ * header says so, and a line marks where the window's own end. A time in a
+ * question about the time between two things comes back soft from
+ * `readTimeAsk` (`INTERVAL_ASK`) and ranks as a soft word does.
+ *
+ * NEARER THE EDGE (HR2, 2026-12-10, from the OM10 HaluMem loss read; lightly
+ * held, revisit after the answer-only run): an open end ("after D", "since
+ * D") keeps the before-block's picks and adds up to `FACTS_FROM_BEFORE_OPEN_SIZE`
+ * by a blend of match and nearness to the window's edge; inside "as of D",
+ * among matches within `FACTS_EDGE_LEAD` of the best, the one nearest D leads
+ * (order only); a stated time that ends before the store's first dated day
+ * and holds nothing says so and shows its best few outside it
+ * (`fromBefore.early`).
+ *
  * A memory matched several ways scores the sum, so it ranks higher; recency
  * only breaks ties. Nothing here calls `Recall.build()` — this is its own
  * path, with its own pool and its own ranking, and tuning ambient recall does
@@ -119,7 +137,8 @@
  *        ever" (learned 11-02), folded in 11-10 · mem_…`; shown on its own
  *        it reads `folded into mem_…`, not `earlier — now`; 2026-11-14)
  *      corrected (was wrong): "gym on Tuesdays" (learned 09-10), corrected 09-11 · mem_…
- *      <the body whole when short, else a 300-character excerpt>
+ *      <the body whole up to 700 characters, else a 700-character excerpt;
+ *       a journal chapter 300 (`FACTS_WHOLE_CHARS`, LC1)>
  *
  *   2. Old gym schedule · mem_… · words · faded: weak, below reach
  *      …its lines and body, as for any result
@@ -130,8 +149,10 @@
  *   …one line each for the next matches, by rank (`FACTS_TAIL_SIZE`,
  *   2026-10-20, from the benchmark loss read; helps real recall too; lightly
  *   held, revisit): shown, never credited, gated as the bodies are (a
- *   settled-over one shown on its own carries `earlier (now …)`); the first
- *   to go when the answer runs out of room, before any excerpt is cut
+ *   settled-over one shown on its own carries `earlier (now …)`); titles cut
+ *   at 80 (`FACTS_TAIL_TITLE_CHARS`, LC1). When the answer runs out of room
+ *   the excerpts step back from 700 to 300 first (LC1), then the blocks go
+ *   (also due, before the window, this tail), then excerpts are cut shorter
  *
  * A SOFT time word ("lately", "recently", "these days", "nowadays"; since
  * 2026-10-20, from the benchmark loss read; helps real recall too; lightly
@@ -174,6 +195,7 @@ import { statusOf, stemTerm, tokenize } from "../../core/store/index.js";
 import type { ContradictionRow, RecallRow } from "../../core/store/index.js";
 import { addDays, daysBetween, localDate, localTime, occurrenceBetween, parseCalendarDate, readableMonth, readableRecurrence } from "../../core/time.js";
 import type { Recurrence } from "../../core/time.js";
+import { updatedDay } from "../../core/updated.js";
 import { UNBOUND_SESSION } from "../../core/types.js";
 import {
   RECALL_EXCERPT_CHARS,
@@ -234,8 +256,32 @@ export const FACTS_ANCHOR_DAYS = 2;
  * review.
  */
 export const FACTS_TAIL_SIZE = 20;
-/** A tail line's title, cut here: 20 lines stay near 1.5 KB with an id and a date (2026-10-20, from the benchmark loss read; helps real recall too; lightly held, revisit; Mike's review). */
-export const FACTS_TAIL_TITLE_CHARS = 48;
+/**
+ * A tail line's title, cut here (2026-10-20, from the benchmark loss read;
+ * helps real recall too; lightly held, revisit; Mike's review). 48 until
+ * LC1 (2026-12-10, the LoCoMo round): 60 of 323 live questions were followed
+ * by opening a row from this list, so it is read and chosen from, and a title
+ * cut at 48 often lost the part that told rows apart. At 80, 20 lines run
+ * about 2 KB with an id and a date (median +381 characters an answer).
+ */
+export const FACTS_TAIL_TITLE_CHARS = 80;
+
+/**
+ * A RESULT SHOWN WHOLE UP TO HERE (LC1, 2026-12-10, from the LoCoMo round;
+ * lightly held, revisit): a memory in the page's results (and in the window's
+ * best from before it) shows its words whole up to this many characters, a
+ * longer one an excerpt this long. A journal chapter keeps
+ * `RECALL_EXCERPT_CHARS` (300): it is a day's account, read by id. Measured on
+ * the live transcripts: a memory cut at 300 was opened afterwards about three
+ * times as often as one shown whole (301 to 700: 4.4%, 300 or under: 1.6%),
+ * and one question in ten opened only memories a 700 cut shows whole. Costs a
+ * median 1,540 characters an answer. When the answer would pass
+ * `RECALL_RESULT_CHARS`, every excerpt steps back to 300 (today's, the
+ * question's part kept as QX1 keeps it) BEFORE any block (also due, before
+ * the window, the title tail) is dropped: measured, 5 of 300 live answers
+ * step back and none loses a block.
+ */
+export const FACTS_WHOLE_CHARS = 700;
 
 /**
  * How many reminders "also due in this window" lists, by date, before saying
@@ -244,7 +290,7 @@ export const FACTS_TAIL_TITLE_CHARS = 48;
  */
 export const FACTS_ALSO_DUE_SIZE = 10;
 
-/** A title in that list, cut here: longer than the tail's, since the title is all it shows (a reminder's day and hour live there). */
+/** A title in that list, cut here: as long as the tail's since LC1 (48 before), since the title is all it shows (a reminder's day and hour live there). */
 export const FACTS_ALSO_DUE_TITLE_CHARS = 80;
 
 /**
@@ -255,11 +301,70 @@ export const FACTS_ALSO_DUE_TITLE_CHARS = 80;
  * lifted, so the bar is this many too (`FactsResult.fromBefore`). Three: the bench's
  * forward-looking "after <date>" questions turn on one or two stated
  * preferences, and three bodies cost about what three results cost (some
- * 1.5 KB) inside `RECALL_RESULT_CHARS`, the first thing after "also due" to go
+ * 1.5 KB at 300, up to about 2.7 KB at LC1's 700) inside `RECALL_RESULT_CHARS`, the first thing after "also due" to go
  * when room runs short. One would miss the second of a pair; five would start
  * to read as a second page.
  */
 export const FACTS_FROM_BEFORE_SIZE = 3;
+
+/**
+ * NEARER THE EDGE, NEARER THE STATE ASKED ABOUT (HR2, 2026-12-10, from the
+ * OM10 HaluMem loss read and its review; lightly held, revisit after the
+ * answer-only run). A window's edge is where the state a question builds on
+ * lives: "as of March" asks for the latest thing known before March's end,
+ * and "after the move on the 5th" builds on what was said on the 5th and just
+ * before it. How near a day is to an edge (`edgeNearness`): 1 on it, half a
+ * month (`FACTS_EDGE_HALF_DAYS`) before it. On the HaluMem replay the half
+ * life barely mattered (7, 14, 30 and 60 days moved the counts by one or two).
+ */
+export const FACTS_EDGE_HALF_DAYS = 30;
+
+/**
+ * INSIDE "AS OF D" (P-B): among comparable matches, the one nearest D leads,
+ * for the ORDER only (`Candidate.lead`), after the weak tail is cut, as the
+ * soft word's bonus is. "Comparable" is a margin of this share of the
+ * question's best match, the same at every rank: within it, the nearer one
+ * leads; a match stronger by more (the profile memory three times as strong as
+ * anything near D) still leads. Conservative on purpose: an exact tie already
+ * went to the later memory (review of #904), and "as of" still netted -22 on
+ * the board, while a margin of a quarter became the one-day reading again (on
+ * the replay it moved the top three on 22 of the 63 questions TW1's open start
+ * fixed). At a tenth: 6 of those 63 change their first result, and on the 84
+ * TW1 broke a memory from day D rises on 45 (in the top three on 28, from 23).
+ * Only "as of" / "as at": "by", "before", "until" and "through" keep their order.
+ */
+export const FACTS_EDGE_LEAD = 0.1;
+
+/**
+ * AN OPEN END ("after D", "since D"; P-A2): the before-block keeps TW1's
+ * `FACTS_FROM_BEFORE_SIZE` best matches exactly as chosen, then adds matches
+ * ranked by a blend of match and nearness to the window's edge, up to this many
+ * in all (the review: 3 slots "may need to be 4 or 5"), each above
+ * `FACTS_BEFORE_OPEN_BAR` of TW1's bar. Those
+ * added are shown at `RECALL_EXCERPT_CHARS` and are the first thing left out
+ * when room runs short, before any result steps back from
+ * `FACTS_WHOLE_CHARS` (`FactItem.edge`). Every other window (a day, a range,
+ * a week, a month, a cutoff) keeps the block as TW1 built it.
+ */
+export const FACTS_FROM_BEFORE_OPEN_SIZE = 5;
+/** The blend for those added: score + this share of the best match anywhere × nearness to the edge. */
+export const FACTS_BEFORE_EDGE_WEIGHT = 0.35;
+/**
+ * The bar for those added: this share of TW1's bar (the window's own third
+ * best). On the HaluMem replay it seldom binds (278 of 279 right after/since
+ * blocks fill all 5 slots with it or without it; the misses' edge-day
+ * evidence reached the block on 26 of 69 with it, 27 without, 15 at the
+ * full bar), but on a smaller store it keeps a one-word match out of a
+ * window that holds enough strong ones ("Drafted the rollback checklist"
+ * under "what was decided about the rollback after 9/21", TW1's own test).
+ * Kept on the review of #987, which offered dropping it.
+ */
+export const FACTS_BEFORE_OPEN_BAR = 0.5;
+
+/** How near a day is to a window's edge, `days` before it: 1 on the edge, ½ at `FACTS_EDGE_HALF_DAYS`. */
+export function edgeNearness(days: number): number {
+  return 1 / (1 + Math.max(0, days) / FACTS_EDGE_HALF_DAYS);
+}
 
 /**
  * SOFT TIME WORDS (2026-10-20, from the benchmark loss read; helps real recall
@@ -270,6 +375,27 @@ export const FACTS_FROM_BEFORE_SIZE = 3;
  * one, a strong old match still beats a weak recent one.
  */
 export const FACTS_SOFT_RECENT_BONUS = 0.25;
+
+/**
+ * A WINDOW THAT LEAVES ALMOST NOTHING (P1, 2026-12-10, from the BEAM loss
+ * read; lightly held, revisit after the re-run): when a window holds at most
+ * `FACTS_THIN_INSIDE` matches and at least `FACTS_THIN_OUTSIDE` match outside
+ * it, nothing is filtered by date. The matches are ranked as they would be
+ * with no window, those inside it first, and the time line says so. "1 match,
+ * 99 outside" on a summary question was a misread window (an anchor on a word
+ * that names no event), and a person asked about a time who remembers one
+ * thing from it says that, and what else they know. Not for a question that
+ * is only time, a window still to come, a cutoff with an open start ("as of",
+ * "until", "before": the state then, #904), or the last session; and only for a
+ * window the system guessed (an event anchor, a bare clock read as today),
+ * never a day, range, week or month the person stated, which keeps its fence
+ * and its best few from before it (review of #985 and its fix round: on the
+ * BEAM 100K replay it fired on 29 of 99 windowed calls as first built, 21 of
+ * them stated days; on anchors and bare clocks only, 6).
+ */
+export const FACTS_THIN_INSIDE = 1;
+/** See `FACTS_THIN_INSIDE`: the fewest matches outside a window before it stops filtering. */
+export const FACTS_THIN_OUTSIDE = 10;
 
 /**
  * The journal label, once per answer that shows a chapter (owner ruling
@@ -393,6 +519,19 @@ export interface FactItem {
    * excerpt, short of room, stays on it.
    */
   readonly focus?: ExcerptFocus;
+  /**
+   * The excerpt at `RECALL_EXCERPT_CHARS` (300), with its own focus, for an
+   * answer short of room (LC1): set when `body` runs past 300, so the step
+   * back from `FACTS_WHOLE_CHARS` shows what a 300 excerpt shows, focused on
+   * the question's part as QX1 focuses it, not a cut of the longer one.
+   */
+  readonly short?: { readonly body: string; readonly focus?: ExcerptFocus };
+  /**
+   * A match the open end's before-block added past TW1's picks (HR2, A2):
+   * shown at `RECALL_EXCERPT_CHARS`, and left out before any result steps
+   * back from `FACTS_WHOLE_CHARS` for room (`renderFactsShown`).
+   */
+  readonly edge?: true;
   readonly bodyChars: number;
   readonly whole: boolean;
   /** The words hold a list or a table (`blockOf`): said on a cut excerpt, so a reader knows to read it whole. */
@@ -419,6 +558,12 @@ export interface FactItem {
   readonly learned: string | null;
   /** A chapter's latest write, when later than `learned`. */
   readonly lastWritten?: string | null;
+  /**
+   * For a current open or state memory (P8 §4, `core/updated.ts`): the day of
+   * its last authored write, `YYYY-MM-DD`, said `updated <date>`. Not a
+   * confirmation. Absent on anything else.
+   */
+  readonly updated?: string;
   /**
    * The time of day it was learned, `HH:MM` in the store's zone (its
    * `created_at`). Absent for a journal entry and for an old row with no
@@ -481,6 +626,19 @@ export interface FactsTime {
    * a window that filters (a soft word in a question that is only time).
    */
   readonly soft?: true;
+  /**
+   * The window left almost nothing (`FACTS_THIN_INSIDE`): `inside` matched in
+   * it and `outside` outside, so nothing was filtered by date; `window` is
+   * null and `said` the window as read, whose matches lead.
+   */
+  readonly thin?: {
+    readonly inside: number;
+    readonly outside: number;
+    /** The matches inside the window: they lead, and a line marks where the rest begin. */
+    readonly ids: readonly string[];
+    /** A clock the window had (a bare "after 9 PM" read as today), as `YYYY-MM-DD HH:MM` bounds. */
+    readonly clock?: { readonly from: string; readonly to: string };
+  };
 }
 
 /**
@@ -527,7 +685,16 @@ export interface FactsResult {
    * matches wholly before the window above the outside count's weak bar, these
    * among them. Page 1 only; absent when there are none.
    */
-  readonly fromBefore?: { readonly items: readonly FactItem[]; readonly of: number };
+  readonly fromBefore?: {
+    readonly items: readonly FactItem[];
+    readonly of: number;
+    /**
+     * Set when the window ends before the store's first dated day and holds
+     * nothing (HR2, OM10's P-E): that day, and `items` are the best matches
+     * from after the window, not before it.
+     */
+    readonly early?: string;
+  };
   /**
    * The title tail: up to `FACTS_TAIL_SIZE` matches after this page's, in
    * rank order (they are the next page's results). Not results: never in the
@@ -571,6 +738,11 @@ interface Candidate {
    * each with the score it matched at — what orders its `earlier:` lines.
    */
   readonly foldedEarlier: Map<string, number>;
+  /**
+   * Added to the score for the ORDER only (HR2): inside "as of D", nearness to
+   * D (`FACTS_EDGE_LEAD`). Never moves a bar, a count or what is kept.
+   */
+  lead?: number;
 }
 
 /** The row's learned moment and dates in the store's zone. */
@@ -1188,6 +1360,39 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
     if (onlyTime || bar <= 0 || c.score >= FACTS_WEAK_FRACTION * bar) outside += 1;
   }
 
+  // ── a window that leaves almost nothing: no filter (`FACTS_THIN_INSIDE`) ──
+  // What lay outside it above its bar joins the results; what is inside
+  // leads (it gains the best score anywhere, so it ranks over every other).
+  // A clock time with no day ("after 9 PM", read as today: `TimeAsk.bareClock`)
+  // widens the same way as soon as today holds nothing then and another day does.
+  let thin: { inside: number; outside: number; window: DayWindow; ids: string[] } | null = null;
+  if (
+    window !== null &&
+    !onlyTime &&
+    ahead === null &&
+    window.from !== OPEN_START &&
+    time?.anchor?.kind !== "session" &&
+    // Only a window the system guessed: an event anchor, or a bare clock read as today. A day, a
+    // range, a week or a month the person stated stays their fence, with the best few from before
+    // it (review of #985 and its fix round: on the BEAM 100K replay most firings were stated days).
+    (time?.anchor?.kind === "event" || time?.bareClock === true) &&
+    ((pool.size <= FACTS_THIN_INSIDE && outside >= FACTS_THIN_OUTSIDE) || (time?.bareClock === true && pool.size === 0 && outside > 0))
+  ) {
+    thin = { inside: pool.size, outside, window, ids: [...pool.keys()] };
+    for (const c of pool.values()) c.score += topAll;
+    for (const [id, c] of beyond) {
+      const bar = told(id) ? topAll : topAllLived;
+      if (bar > 0 && c.score < FACTS_WEAK_FRACTION * bar) {
+        weak += 1;
+        continue;
+      }
+      pool.set(id, c);
+    }
+    beyond.clear();
+    window = null;
+    outside = 0;
+  }
+
   // ── a soft word: the recent first, nothing filtered ─────────────────────
   // After the weak tail, so the bar is the matches' own; the ORDER only.
   if (softWindow !== null && top > 0) {
@@ -1196,6 +1401,45 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
       if (inWindow(r, softWindow, null, zone, chapterDates) === null) continue;
       c.score += FACTS_SOFT_RECENT_BONUS * top;
       c.ways.add("time");
+    }
+  }
+
+  // ── nearer the edge, nearer the state asked about (HR2) ────────────────
+  /**
+   * A row's latest day at or before `edge`: its event date's last day, else a
+   * chapter's latest dated heading, else when it was learned (a chapter: its
+   * latest write). Null when it carries no day.
+   */
+  const dayNear = (r: RecallRow | undefined, edge: string): string | null => {
+    if (r === undefined) return null;
+    const clamp = (d: string): string => (d > edge ? edge : d);
+    const c = r.occurred_on === null ? null : parseCalendarDate(r.occurred_on);
+    if (c !== null) return clamp(c.first > edge ? c.first : c.last);
+    if (r.type === "episode") {
+      const heads = chapterDates(r.id).filter((d) => d <= edge);
+      if (heads.length > 0) return heads.reduce((a, b) => (a > b ? a : b));
+    }
+    const first = r.created_at;
+    if (first === null || first <= 0) return r.learned_on.length > 0 ? clamp(r.learned_on) : null;
+    const last = r.type === "episode" && r.updated_at !== null ? Math.max(first, r.updated_at) : first;
+    return clamp(localDate(last, zone));
+  };
+  /** Days from a row's `dayNear` to `edge`; null when it has none. */
+  const daysTo = (r: RecallRow | undefined, edge: string): number | null => {
+    const d = dayNear(r, edge);
+    return d === null ? null : safe(() => daysBetween(d, edge), null);
+  };
+  // Inside "as of D" (an open start, a closed end; P-B): among comparable
+  // matches the one nearest D leads, for the ORDER only (after the weak tail
+  // is cut, as the soft word's), so a much stronger older match still wins.
+  const cutoff =
+    window !== null && window.from === OPEN_START && window.to !== OPEN_END && !lookAhead && !onlyTime && /^as (?:of|at)\b/i.test(time?.cue ?? "")
+      ? window.to
+      : null;
+  if (cutoff !== null && top > 0) {
+    for (const c of pool.values()) {
+      const d = daysTo(rows.get(c.id), cutoff);
+      if (d !== null) c.lead = FACTS_EDGE_LEAD * top * edgeNearness(d);
     }
   }
 
@@ -1259,7 +1503,7 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
     (told(a.id) ? 1 : 0) - (told(b.id) ? 1 : 0) ||
     outsideAhead(a) - outsideAhead(b) ||
     byDate(a, b) ||
-    b.score - a.score ||
+    b.score + (b.lead ?? 0) - (a.score + (a.lead ?? 0)) ||
     lastHappened(a, b) ||
     moment(b.id) - moment(a.id) ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -1339,19 +1583,57 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
   // of the page's results. Page 1 only.
   const before: FactItem[] = [];
   let beforeOf = 0;
-  // Not for a window that reaches past today ("next week", "tomorrow", "what's on today"): what is
-  // learned by now is all "before" it, and a reminder due after it is no answer (review of #904).
-  if (window !== null && ahead === null && !onlyTime && page === 1 && outside > 0) {
-    const firstK = kept.slice(0, FACTS_FROM_BEFORE_SIZE);
-    const rankBar = firstK.length < FACTS_FROM_BEFORE_SIZE ? 0 : Math.min(...firstK.map((c) => c.score));
+  // ── a stated time before anything remembered (HR2, OM10's P-E) ─────────
+  // "Is my birth date 1982-10-08?" opened a window in 1982 on a store that
+  // begins in 2025: nothing can be inside it, so the fence said nothing and
+  // the answer was empty. A day, range, week or month the person stated that
+  // ends before the store's first dated day, holding no match, says so and
+  // shows its best few matches outside it, labeled (`fromBefore.early`).
+  // Not a question that is only time ("what happened in 2019?": the honest
+  // answer is nothing), an anchor, a soft word, a cutoff with an open start,
+  // or a window still to come. The first day is read from day-precision dates
+  // on the fields a past window reads (event, learned, a chapter's headings; not
+  // a reminder date, which a past window does not read: a birthday reminder
+  // anchored in 1990 is no memory from 1990): a year-only date, or none, is
+  // never the first.
+  let early: string | null = null;
+  if (
+    window !== null &&
+    page === 1 &&
+    !onlyTime &&
+    ahead === null &&
+    pool.size === 0 &&
+    outside > 0 &&
+    time !== null &&
+    time.anchor === null &&
+    time.soft !== true &&
+    time.clock === null &&
+    window.from !== OPEN_START
+  ) {
+    let first: string | null = null;
+    const consider = (d: string | null | undefined): void => {
+      if (d === null || d === undefined || d.length === 0) return;
+      const c = parseCalendarDate(d);
+      if (c === null || (c.precision !== "day" && c.precision !== "range")) return;
+      if (first === null || c.first < first) first = c.first;
+    };
+    for (const r of rows.values()) {
+      if (neverAResult(r)) continue;
+      consider(r.occurred_on);
+      consider(learnedOf(r, zone));
+      if (r.type === "episode") for (const d of chapterDates(r.id)) consider(d);
+    }
+    // (Assigned in `consider`, which the narrowing does not follow.)
+    const firstDay = first as string | null;
+    if (firstDay !== null && window.to < firstDay) early = firstDay;
+  }
+  if (early !== null) {
     const picks: Candidate[] = [];
     for (const c of [...beyond.values()].sort(order)) {
       const weakBar = told(c.id) ? topAll : topAllLived;
       if (weakBar > 0 && c.score < FACTS_WEAK_FRACTION * weakBar) continue;
-      if (!beforeWindow(rows.get(c.id) as RecallRow, window, zone, chapterDates, repeats)) continue;
-      // Counted whether shown or not: the label's "of" is what lies before the window.
       beforeOf += 1;
-      if (picks.length >= FACTS_FROM_BEFORE_SIZE || c.score <= rankBar) continue;
+      if (picks.length >= FACTS_FROM_BEFORE_SIZE) continue;
       const doc = read(c.id);
       if (doc === null) continue;
       const toks = likeness(doc);
@@ -1363,6 +1645,66 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
       const r = rows.get(c.id) as RecallRow;
       const faded = r.type === "memory" && safe(() => hasFaded(store.physicsOf(c.id), day), false);
       before.push(factItem(ctx, c, r, read(c.id) as { title: string | null; body: string }, pairs, w.tokens, w.weights, today, zone, null, canName, faded, dueLine(r, undefined)));
+    }
+  }
+  // Not for a window that reaches past today ("next week", "tomorrow", "what's on today"): what is
+  // learned by now is all "before" it, and a reminder due after it is no answer (review of #904).
+  if (early === null && window !== null && ahead === null && !onlyTime && page === 1 && outside > 0) {
+    const firstK = kept.slice(0, FACTS_FROM_BEFORE_SIZE);
+    const rankBar = firstK.length < FACTS_FROM_BEFORE_SIZE ? 0 : Math.min(...firstK.map((c) => c.score));
+    // AN OPEN END ("after D", "since D"; HR2, OM10's P-A2): the state at the
+    // window's edge is what the question builds on. TW1's best few stay as
+    // chosen (old stated preferences stay in sight); then more, ranked by a
+    // blend of match and nearness to the edge (`FACTS_BEFORE_EDGE_WEIGHT`),
+    // up to `FACTS_FROM_BEFORE_OPEN_SIZE` in all, above half TW1's bar; the block
+    // is shown in the blend's order, those added at 300 (`FactItem.edge`). Every
+    // other window (a day, a range, a week, a month) keeps TW1's block.
+    const openEnded = time !== null && time.anchor === null && window.from !== OPEN_START && (window.to === OPEN_END || /^since\b/i.test(time.cue));
+    const edge = addDays(window.from, -1);
+    const blend = new Map<string, number>();
+    const blended = (c: Candidate): number => {
+      let b = blend.get(c.id);
+      if (b === undefined) {
+        const d = daysTo(rows.get(c.id), edge);
+        b = c.score + (d === null ? 0 : FACTS_BEFORE_EDGE_WEIGHT * topAll * edgeNearness(d));
+        blend.set(c.id, b);
+      }
+      return b;
+    };
+    const byBlend = (a: Candidate, b: Candidate): number => (told(a.id) ? 1 : 0) - (told(b.id) ? 1 : 0) || blended(b) - blended(a) || order(a, b);
+    const picks: Candidate[] = [];
+    const eligible = (c: Candidate): boolean => {
+      const weakBar = told(c.id) ? topAll : topAllLived;
+      if (weakBar > 0 && c.score < FACTS_WEAK_FRACTION * weakBar) return false;
+      return beforeWindow(rows.get(c.id) as RecallRow, window, zone, chapterDates, repeats);
+    };
+    const byScore = [...beyond.values()].filter(eligible).sort(order);
+    // Counted whether shown or not: the label's "of" is what lies before the window.
+    beforeOf = byScore.length;
+    const take = (list: readonly Candidate[], upTo: number, over: number): void => {
+      for (const c of list) {
+        if (picks.length >= upTo) return;
+        if (c.score <= over || picks.includes(c)) continue;
+        const doc = read(c.id);
+        if (doc === null) continue;
+        const toks = likeness(doc);
+        if (keptLikeness.some((k) => alike(k, toks) >= FACTS_NEAR_DUPLICATE)) continue;
+        keptLikeness.push(toks);
+        picks.push(c);
+      }
+    };
+    // TW1's picks, as ever; then, for an open end, more by the blend, shown in its order.
+    take(byScore, FACTS_FROM_BEFORE_SIZE, rankBar);
+    const tw1 = new Set(picks);
+    if (openEnded) {
+      take([...byScore].sort(byBlend), FACTS_FROM_BEFORE_OPEN_SIZE, FACTS_BEFORE_OPEN_BAR * rankBar);
+      picks.sort(byBlend);
+    }
+    for (const c of picks) {
+      const r = rows.get(c.id) as RecallRow;
+      const faded = r.type === "memory" && safe(() => hasFaded(store.physicsOf(c.id), day), false);
+      const item = factItem(ctx, c, r, read(c.id) as { title: string | null; body: string }, pairs, w.tokens, w.weights, today, zone, null, canName, faded, dueLine(r, undefined));
+      before.push(tw1.has(c) ? item : { ...item, edge: true });
     }
   }
   // The title tail: the next matches, one line each, from what the walk kept.
@@ -1433,7 +1775,7 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
     page,
     pages,
     memories,
-    ...(before.length === 0 ? {} : { fromBefore: { items: before, of: beforeOf } }),
+    ...(before.length === 0 ? {} : { fromBefore: { items: before, of: beforeOf, ...(early === null ? {} : { early }) } }),
     tail,
     ...(alsoDue === undefined ? {} : { alsoDue }),
     faded: fadedMatched,
@@ -1445,12 +1787,15 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
         ? null
         : {
             cue: time.cue,
-            said: anchor !== undefined ? window : time.said,
+            said: anchor !== undefined ? (thin?.window ?? window) : time.said,
             window,
             stretch: anchor?.kind === "event" && anchor.date !== null ? FACTS_ANCHOR_DAYS : time.stretch,
             ...(anchor === undefined ? {} : { anchor }),
             outside,
             ...(softWindow === null ? {} : { soft: true as const }),
+            ...(thin === null
+              ? {}
+              : { thin: { inside: thin.inside, outside: thin.outside, ids: thin.ids, ...(time.clock === null ? {} : { clock: time.clock }) } }),
           },
     subjects,
     considered,
@@ -1504,8 +1849,11 @@ function factItem(
   }
   const flat = text.replace(/^[ \t]*#{1,6}[ \t]+/gm, "").replace(/\s+/g, " ").trim();
   // The part the question's words reach, when that is past the head (QX1).
-  const excerpt = focusExcerpt(flat, weights, RECALL_EXCERPT_CHARS, row.title ?? doc.title);
+  // Whole up to `FACTS_WHOLE_CHARS`, a journal chapter 300 (LC1); the 300
+  // excerpt kept beside a longer one for an answer short of room.
+  const excerpt = focusExcerpt(flat, weights, journal ? RECALL_EXCERPT_CHARS : FACTS_WHOLE_CHARS, row.title ?? doc.title);
   const body = excerpt.text;
+  const short = body.length > RECALL_EXCERPT_CHARS ? focusExcerpt(flat, weights, RECALL_EXCERPT_CHARS, row.title ?? doc.title) : null;
   const parts = provenanceParts(store, c.id, ctx.sessionId, ctx.counterpart.spans);
   const learned = learnedOf(row, zone);
   const lastWritten = journal && row.updated_at !== null ? localDate(row.updated_at, zone) : null;
@@ -1613,6 +1961,7 @@ function factItem(
     ...(chapter === undefined ? {} : { chapter }),
     body,
     ...(excerpt.focus === undefined ? {} : { focus: excerpt.focus }),
+    ...(short === null ? {} : { short: short.focus === undefined ? { body: short.text } : { body: short.text, focus: short.focus } }),
     bodyChars: doc.body.length,
     whole: body.length === flat.length && chapter === undefined,
     ...(block === null ? {} : { block }),
@@ -1625,6 +1974,10 @@ function factItem(
     ...(due === null || journal ? {} : { due: due.date, ...(due.every === undefined ? {} : { every: due.every }) }),
     learned,
     ...(lastWritten !== null && lastWritten !== learned ? { lastWritten } : {}),
+    ...((): { updated?: string } => {
+      const d = journal || now !== undefined ? null : safe(() => updatedDay(store, row.id), null);
+      return d === null ? {} : { updated: d };
+    })(),
     ...(learnedAt.length === 5 ? { learnedAt } : {}),
     where: parts?.where ?? null,
     who: parts?.who ?? null,
@@ -1813,11 +2166,13 @@ function itemLines(m: FactItem, i: number | "-", today: string, excerptChars: nu
     if (m.reader !== undefined) out.push(`   ${m.reader}`);
     const where = m.where === null ? "" : ` in ${m.where}`;
     const who = m.who === null ? "" : ` · ${m.who}`;
+    // Said only when it isn't the learned day (review of #958): the same day twice says nothing.
+    const updated = m.updated === undefined || m.updated === m.learned ? "" : ` · updated ${shortDate(m.updated, today)}`;
     const standing = m.current ? "CURRENT" : m.folded === true ? `folded into ${m.now ?? "?"}` : `earlier — now ${m.now ?? "?"}`;
     const extra = m.standing.length === 0 ? "" : ` · ${m.standing.join(" · ")}`;
     const by = m.timeBy === "learned" && m.occurredOn === null ? " (in the window by this date)" : "";
     const at = time === undefined ? "" : ` ${time}`;
-    out.push(`   learned ${m.learned === null ? "date unknown" : `${shortDate(m.learned, today)}${at}`}${by}${where}${who} · ${standing}${extra}`);
+    out.push(`   learned ${m.learned === null ? "date unknown" : `${shortDate(m.learned, today)}${at}`}${by}${where}${who}${updated} · ${standing}${extra}`);
   }
   for (const e of m.earlier) {
     const learned = e.learned === null ? "" : ` (learned ${shortDate(e.learned, today)})`;
@@ -1848,8 +2203,10 @@ function itemLines(m: FactItem, i: number | "-", today: string, excerptChars: nu
   // The head line stays — rank, id and ways ride on it. A title that is only
   // the start of the words keeps them.
   if (!m.journal && m.whole && m.block === undefined && sameWords(m.line, m.body)) return out;
-  // A focused excerpt cut shorter stays on its span (QX1).
-  const words = m.body.length <= excerptChars ? m.body : m.focus === undefined ? cutExcerpt(m.body, excerptChars) : refocus(m.body, m.focus, excerptChars);
+  // A focused excerpt cut shorter stays on its span (QX1). Stepped back to
+  // 300 or below, the 300 excerpt is the start (LC1), as it was before 700.
+  const from = m.short !== undefined && excerptChars <= RECALL_EXCERPT_CHARS ? m.short : m;
+  const words = from.body.length <= excerptChars ? from.body : from.focus === undefined ? cutExcerpt(from.body, excerptChars) : refocus(from.body, from.focus, excerptChars);
   // The verbatim trial (2026-10-11): a list or a table kept word for word is
   // flattened into the excerpt; saying it is there tells a reader the rest is
   // worth the read by id.
@@ -1920,8 +2277,9 @@ function sameDayTimes(memories: readonly FactItem[]): ReadonlyMap<string, string
 
 /**
  * The answer a facts question returns, as labeled lines. Bounded by
- * `RECALL_RESULT_CHARS`: past it, the title tail goes first, then excerpts
- * are cut shorter until it fits.
+ * `RECALL_RESULT_CHARS`: past it, the excerpts step back from 700 to 300
+ * first (LC1), then "also due", the matches from before the window and the
+ * title tail go, then excerpts are cut shorter until it fits.
  */
 export function renderFacts(r: FactsResult): string {
   return renderFactsShown(r).text;
@@ -1932,7 +2290,12 @@ export function renderFacts(r: FactsResult): string {
  * (`fromBefore`) made it into the text: dropped for room, they were not shown,
  * so they are not in the answer's `ids` either (review of #904).
  */
-export function renderFactsShown(r: FactsResult): { readonly text: string; readonly fromBeforeShown: boolean } {
+export function renderFactsShown(r: FactsResult): {
+  readonly text: string;
+  readonly fromBeforeShown: boolean;
+  /** The before-block's items the text shows (in the answer's `ids`). */
+  readonly fromBeforeIds: readonly string[];
+} {
   // The title tail goes before any excerpt is cut (2026-10-20, from the
   // benchmark loss read; helps real recall too; lightly held, revisit; first
   // after the excerpts reached 60, changed on the review of #544): the page's
@@ -1941,23 +2304,37 @@ export function renderFactsShown(r: FactsResult): { readonly text: string; reado
   // match, and never pushes one off the page.
   // The matches from before the window (TW1, 2026-12-02) go next, before the
   // tail: they are outside the time asked, and never cost a result its room.
-  const steps: readonly (readonly [number, boolean, boolean, boolean])[] = [
-    [RECALL_EXCERPT_CHARS, true, true, true],
-    [RECALL_EXCERPT_CHARS, true, false, true],
-    [RECALL_EXCERPT_CHARS, true, false, false],
-    [RECALL_EXCERPT_CHARS, false, false, false],
-    [150, false, false, false],
-    [60, false, false, false],
-    [0, false, false, false],
+  // Before any of them, the excerpts step back from `FACTS_WHOLE_CHARS` to
+  // 300 (LC1, 2026-12-10): a block is a whole line of sight, 400 characters
+  // more of a result is not. And before that step, what an open end added past
+  // TW1's picks (`FactItem.edge`; HR2) goes: it never costs a result its 700.
+  const steps: readonly (readonly [number, boolean, boolean, boolean, boolean])[] = [
+    [FACTS_WHOLE_CHARS, true, true, true, true],
+    [FACTS_WHOLE_CHARS, true, true, true, false],
+    [RECALL_EXCERPT_CHARS, true, true, true, false],
+    [RECALL_EXCERPT_CHARS, true, false, true, false],
+    [RECALL_EXCERPT_CHARS, true, false, false, false],
+    [RECALL_EXCERPT_CHARS, false, false, false, false],
+    [150, false, false, false, false],
+    [60, false, false, false, false],
+    [0, false, false, false, false],
   ];
-  const any = (r.fromBefore?.items.length ?? 0) > 0;
-  for (const [excerpt, withTail, withAlso, withBefore] of steps) {
-    const text = renderAt(r, r.today, excerpt, withTail, withAlso, withBefore);
+  const items = r.fromBefore?.items ?? [];
+  const edges = items.some((m) => m.edge === true);
+  for (const [excerpt, withTail, withAlso, withBefore, withEdge] of steps) {
+    // Without anything the open end added, the second step is the first again.
+    if (!withEdge && !edges && excerpt === FACTS_WHOLE_CHARS) continue;
+    const text = renderAt(r, r.today, excerpt, withTail, withAlso, withBefore, withEdge);
     if (text.length <= RECALL_RESULT_CHARS || excerpt === 0) {
-      return { text: text.length <= RECALL_RESULT_CHARS ? text : cutExcerpt(text, RECALL_RESULT_CHARS), fromBeforeShown: any && withBefore };
+      const shown = withBefore ? items.filter((m) => withEdge || m.edge !== true) : [];
+      return {
+        text: text.length <= RECALL_RESULT_CHARS ? text : cutExcerpt(text, RECALL_RESULT_CHARS),
+        fromBeforeShown: shown.length > 0,
+        fromBeforeIds: shown.map((m) => m.id),
+      };
     }
   }
-  return { text: "", fromBeforeShown: false };
+  return { text: "", fromBeforeShown: false, fromBeforeIds: [] };
 }
 
 /**
@@ -2014,16 +2391,22 @@ function alsoDueLines(r: FactsResult, today: string): string[] {
  *      you said · done · happened 2034-05-06
  *      …
  */
-function beforeLines(r: FactsResult, today: string, excerpt: number): string[] {
-  const b = r.fromBefore?.items ?? [];
+function beforeLines(r: FactsResult, today: string, excerpt: number, withEdge = true): string[] {
+  const b = (r.fromBefore?.items ?? []).filter((m) => withEdge || m.edge !== true);
   if (b.length === 0) return [];
   const of = Math.max(b.length, r.fromBefore?.of ?? 0);
-  const out = [`outside the window, from before it (the best ${String(b.length)} of ${String(of)}; not in the time asked):`];
-  for (const m of b) out.push(...itemLines(m, "-", today, excerpt, undefined, null));
+  const early = r.fromBefore?.early;
+  const out = [
+    early === undefined
+      ? `outside the window, from before it (the best ${String(b.length)} of ${String(of)}; not in the time asked):`
+      : `nothing is dated that early (the first dated is ${shortDate(early, today)}); the best ${String(b.length)} of ${String(of)} outside the window:`,
+  ];
+  // What the open end added past TW1's picks is shown at 300 (HR2, after LC1).
+  for (const m of b) out.push(...itemLines(m, "-", today, m.edge === true ? Math.min(excerpt, RECALL_EXCERPT_CHARS) : excerpt, undefined, null));
   return out;
 }
 
-function renderAt(r: FactsResult, today: string, excerpt: number, withTail = true, withAlso = true, withBefore = true): string {
+function renderAt(r: FactsResult, today: string, excerpt: number, withTail = true, withAlso = true, withBefore = true, withEdge = true): string {
   const lines: string[] = [];
   const first = (r.page - 1) * FACTS_PAGE_SIZE;
   const shown = r.memories.length;
@@ -2048,7 +2431,16 @@ function renderAt(r: FactsResult, today: string, excerpt: number, withTail = tru
               ? shortDate(w.from, today)
               : `${shortDate(w.from, today)}..${shortDate(w.to, today)}`;
     const out = t.outside > 0 ? ` · ${String(t.outside)} more match outside it` : "";
-    if (t.anchor !== undefined && t.anchor.date === null) {
+    if (t.thin !== undefined) {
+      // A window that left almost nothing (`FACTS_THIN_INSIDE`): read, said, and not used as a filter.
+      const clockSpan = t.thin.clock === undefined ? "" : `, ${t.thin.clock.from.slice(11)}–${t.thin.clock.to.slice(11)}`;
+      const where =
+        t.anchor !== undefined && t.anchor.kind === "event" && t.anchor.date !== null
+          ? `${t.anchor.phrase} → ${shortDate(t.anchor.date, today)}${t.anchor.id === undefined ? "" : ` (${t.anchor.id})`}, window ${span(t.said)}`
+          : `${t.cue} → ${span(t.said)}${clockSpan}`;
+      const inside = t.thin.inside === 0 ? "nothing matched inside it" : `only ${String(t.thin.inside)} match${t.thin.inside === 1 ? "" : "es"} inside it`;
+      lines.push(`time: ${where} — ${inside} and ${String(t.thin.outside)} outside, so nothing was filtered by date${t.thin.inside > 0 ? "; inside it first" : ""}`);
+    } else if (t.anchor !== undefined && t.anchor.date === null) {
       lines.push(
         t.anchor.kind === "event"
           ? `time: ${t.cue} — no memory names "${t.anchor.phrase}", so nothing was filtered by time`
@@ -2077,7 +2469,7 @@ function renderAt(r: FactsResult, today: string, excerpt: number, withTail = tru
     lines.push(`${String(r.duplicates)} near-duplicate${r.duplicates === 1 ? "" : "s"} of a result shown left out`);
   }
   const also = withAlso ? alsoDueLines(r, today) : [];
-  const earlier = withBefore ? beforeLines(r, today, excerpt) : [];
+  const earlier = withBefore ? beforeLines(r, today, excerpt, withEdge) : [];
   if (r.matched === 0 && earlier.length === 0) {
     lines.push("");
     lines.push("Nothing matched. Try the words the memory itself would use, a person or project it names, or a wider time.");
@@ -2086,11 +2478,20 @@ function renderAt(r: FactsResult, today: string, excerpt: number, withTail = tru
   }
   // Nothing inside the time asked, but the best matches before it follow (TW1).
   if (r.matched === 0) lines.push("", "Nothing matched inside the time asked.");
-  const shownBefore = earlier.length > 0 ? (r.fromBefore?.items ?? []) : [];
+  const shownBefore = earlier.length > 0 ? (r.fromBefore?.items ?? []).filter((m) => withEdge || m.edge !== true) : [];
   const times = sameDayTimes(r.memories);
   // A soft word's past week is not a window the facts were kept by: no "may be inside the time asked".
-  const asked = r.time?.soft === true ? null : (r.time?.said ?? r.time?.window ?? null);
+  const asked = r.time?.soft === true || r.time?.thin !== undefined ? null : (r.time?.said ?? r.time?.window ?? null);
+  // A window that left almost nothing (`FACTS_THIN_INSIDE`): a line where its
+  // own matches end, so an answer never takes what lies outside for inside.
+  const thin = r.time?.thin;
+  const insideIds = new Set(thin?.ids ?? []);
+  let marked = false;
   r.memories.forEach((m, i) => {
+    if (thin !== undefined && !marked && !insideIds.has(m.id)) {
+      marked = true;
+      lines.push("", `${insideIds.size === 0 ? "nothing" : "nothing more"} inside the time asked; outside it, ranked by match:`);
+    }
     lines.push("");
     lines.push(...itemLines(m, first + i + 1, today, excerpt, times.get(m.id), asked));
   });
@@ -2103,7 +2504,10 @@ function renderAt(r: FactsResult, today: string, excerpt: number, withTail = tru
   if (also.length > 0) lines.push("", ...also);
   lines.push("");
   const foot: string[] = [];
-  if (r.memories.some((m) => !m.whole) || tail.length > 0 || shownBefore.some((m) => !m.whole)) foot.push(`read any whole with ids: [...] (up to ${String(RECALL_MAX_IDS)})`);
+  // A memory whole at 700 but stepped back for room is cut, and says so (LC1).
+  const cut = (m: FactItem): boolean => !m.whole || m.body.length > excerpt;
+  const cutBefore = (m: FactItem): boolean => !m.whole || m.body.length > (m.edge === true ? Math.min(excerpt, RECALL_EXCERPT_CHARS) : excerpt);
+  if (r.memories.some(cut) || tail.length > 0 || shownBefore.some(cutBefore)) foot.push(`read any whole with ids: [...] (up to ${String(RECALL_MAX_IDS)})`);
   if (r.page < r.pages) foot.push(`page: ${String(r.page + 1)} for the next`);
   if (foot.length > 0) lines.push(`${foot.join(" · ")}.`);
   if (r.memories.some((m) => m.journal) || (tail.length > 0 && r.tail.some((t) => t.journal)) || shownBefore.some((m) => m.journal)) lines.push(FACTS_JOURNAL_GLOSS);

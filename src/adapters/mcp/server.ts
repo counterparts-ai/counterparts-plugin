@@ -56,15 +56,17 @@
  */
 import { MCP_OVERSIZE_EVENT, MCP_PART_EVENT, MCP_RECALL_EVENT, MCP_WRITE_EVENT, boundedIds } from "../../core/counterpart.js";
 import { closeHints, mayCloseSubject, noteCloseHintsShown } from "../../core/close-hint.js";
+import { SAME_DATED_HINT, SAME_DATED_SHOWN_EVENT, SAME_DATED_TUNABLES, dateHintNote, dateHints, noteDateHintShown } from "../../core/date-hint.js";
 import type { OpenItemHead } from "../../core/close-hint.js";
 import { CONTRADICTION_TUNABLES, HELD_HINT, NEIGHBOURS_HINT, SLOT_HINT, contentWords } from "../../core/reconsolidation.js";
 import type { Neighbour } from "../../core/reconsolidation.js";
-import { localDate, todayIn } from "../../core/time.js";
+import { addDays, daySpan, localDate, todayIn } from "../../core/time.js";
+import { updatedDay } from "../../core/updated.js";
 import type { Recurrence } from "../../core/time.js";
 import type { Counterpart, DepositResult, SentFacts } from "../../core/counterpart.js";
 import { LAST_EXCHANGE_HANDLE, lastExchangeAnswer } from "../../core/handoff/last-exchange.js";
 import { HANDOFFS_HERE_HANDLE } from "../../core/handoff/index.js";
-import { COMING_UP_HANDLE, ELSEWHERE_HANDLE, HANDOFFS_HANDLE } from "../../core/counterpart-wake-shape.js";
+import { COMING_UP_HANDLE, ELSEWHERE_HANDLE, HANDOFFS_HANDLE, forgetOwedItems } from "../../core/counterpart-wake-shape.js";
 import type { Cue } from "../../core/counterpart-wake-shape.js";
 import { placeWords } from "../../core/handoff/last-here.js";
 import { loadGateState } from "../../core/recall/index.js";
@@ -97,7 +99,7 @@ import { homedir } from "node:os";
 
 import { NONESSENTIAL_TRAFFIC_ENV, UPDATE_CHECK_ENV, UPDATE_OFF_KEY, askedOff, updateSwitch } from "../update-check.js";
 import type { UpdateSwitch } from "../update-check.js";
-import { CLAUDE_AI_HOST, CODEX_HOST, CODEX_HOST_NAME, CODE_TAB_ENTRYPOINT, DEFAULT_HOST, DESKTOP_HOST, DESKTOP_SCOPE, chatScopeOf, claudeCodeEnvMarker, hostOfClient, isChatHost, isPseudoScope, isReaderHost, wordingFor } from "../hosts.js";
+import { CLAUDE_AI_HOST, CODEX_HOST, CODEX_HOST_NAME, CODE_TAB_ENTRYPOINT, DEFAULT_HOST, DESKTOP_HOST, DESKTOP_SCOPE, chatScopeOf, claudeCodeEnvMarker, hostOfClient, isChatHost, isPseudoScope, isReaderHost, NO_NIGHT_CHAIN_SEEN_KEY, runsNoNightChain, wordingFor } from "../hosts.js";
 import { READER_FEELINGS_META_KEY, READER_SAID_BY_META_KEY, READER_US_META_KEY, isCounterpartIdentityRow, readerLabel, writesReaderSelf, writesReaderUs } from "../../core/reader-note.js";
 import type { ReaderSelf } from "../../core/reader-note.js";
 import { PLUGIN_ROOT_ENV, recordedForThisCopy } from "../plugin.js";
@@ -224,6 +226,9 @@ const RECALL_ID_KEYS: ReadonlySet<string> = new Set(["ids", "handle"]);
 /** How many items the `still open` handle gives a page (2026-10-25). CAL. */
 export const STILL_OPEN_PAGE = 20;
 
+/** What `updated` on an open or state item means, said once in a handle's note (P8 §4). */
+const UPDATED_NOTE = "updated: the day it was last written, not a check that it still holds.";
+
 /**
  * The facts questions that ask for the list itself (2026-10-25, the O1
  * builder): on the owner's 10-25 snapshot these matched none of 156 open
@@ -265,11 +270,15 @@ export function asksStillOpen(question: string): boolean {
   const folded = question.toLowerCase().replace(/[’']/g, "").replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ").trim();
   return STILL_OPEN_QUESTIONS.has(folded);
 }
-import { openCarry, openSettlesCounts, STILL_OPEN_HANDLE, WAKE_BUILD_KEY } from "../../core/self/index.js";
+import { BRIEFING_KEY, markWakeBehind, openCarry, openSettlesCounts, STILL_OPEN_HANDLE, WAKE_BUILD_KEY } from "../../core/self/index.js";
+import { chaseSidebarStatus } from "../sidebar-chase.js";
 import type { PageWriterMode } from "../../core/self/index.js";
 import { canonicalToolName, toolDefinitions, toolSpec } from "./tools.js";
+import { CHECK_LOG_LINE, transcriptsAsk, transcriptsRecall, withTranscripts } from "./transcripts.js";
+import type { TranscriptsOption } from "./transcripts.js";
 import { MANUAL_HANDLE, MANUAL_PATH, findSection, installedManual, manualAsk, manualIndexText } from "./manual.js";
 import { DELETED_HANDLE, heldList, heldWakeLine, holdForRemoval, releaseHold, removalRefusal } from "../../core/removal-hold.js";
+import { mentionCount, mentionPlaces, mentionWords, undoMentionWords } from "../../core/self/mentions.js";
 import { SET_DOWN_HANDLE, lineOnPage, preparePage, readSetDowns } from "../../core/self/set-down.js";
 import { nominateStory } from "../../core/self/stories.js";
 import { SET_DOWN_LIMITS } from "../../core/self/tunables.js";
@@ -302,6 +311,7 @@ import {
   claudeAiInstructions,
   deletedNote,
   claudeAiNightLine,
+  NO_CHAIN_NIGHT_LINE,
 } from "./server-words.js";
 import { resolveScope, SEEN_SESSIONS, EVENT_RING } from "./server-options.js";
 import type {
@@ -318,6 +328,8 @@ import {
   doneDateAsOccurred,
   readTags,
   reminderEcho,
+  quietedEcho,
+  saidByUnread,
   ownPlumbingEcho,
   titleEcho,
   undatedReminderWarning,
@@ -416,12 +428,23 @@ export class McpServer {
   clientName: string | null = null;
   /** The `clientInfo.version` it sent beside it, or null (the claude.ai trial's call log reads both). */
   clientVersion: string | null = null;
+  /**
+   * THIS CALL'S CLIENT, as the door that carried it knows it (GW1, 2026-12-05): the hosted door's one
+   * server per store serves every connection, so `clientName` is whichever initialized last. Undefined
+   * when the door doesn't say (stdio, the local door, a connection it never saw initialize), and then
+   * `clientName` stands in. Set for one `handle`; calls on one server run one at a time.
+   */
+  private callClient: string | null | undefined = undefined;
+  /** This call carried a connection id the door doesn't know (GW1 review: after a deploy): no night line, no claim. */
+  private callUnknownConnection = false;
   /** The claude.ai trial's canary, said in `instructions` only (`McpServerOptions.canary`). */
   private readonly canary: string | undefined;
 
   private readonly embedderGiven: QuestionEmbedder | null;
   private readonly registryDir: string;
   private readonly scopesFile: string | null;
+  /** P8 lane S: the entry point's transcript wiring (Claude Code launches only); null: none. */
+  private readonly transcripts: TranscriptsOption | null;
   private readonly scopeCommandCtx: ScopeCommandContext | undefined;
   private readonly install: InstallRoute;
   private readonly sessionTtlMs: number;
@@ -500,6 +523,7 @@ export class McpServer {
     this.sessionTtlMs = opts.sessionTtlMs ?? SESSION_TTL_MS;
     this.resultCeilingChars = opts.resultCeilingChars ?? TOOL_RESULT_CEILING.CHARS;
     this.host = opts.host ?? DEFAULT_HOST;
+    this.transcripts = opts.transcripts ?? null;
     this.lifecycleOpts = opts.lifecycle ?? {};
     this.wakeNotice = opts.wakeNotice;
     this.removalOpts = opts.removal ?? {};
@@ -656,7 +680,18 @@ export class McpServer {
    * One request in, one response out — or `null` for a notification, which is
    * answered with nothing at all.
    */
-  async handle(request: Request): Promise<Response | null> {
+  async handle(request: Request, context: { readonly client?: string | null; readonly unknownConnection?: boolean } = {}): Promise<Response | null> {
+    this.callClient = context.client;
+    this.callUnknownConnection = context.unknownConnection === true;
+    try {
+      return await this.handleRequest(request);
+    } finally {
+      this.callClient = undefined;
+      this.callUnknownConnection = false;
+    }
+  }
+
+  private async handleRequest(request: Request): Promise<Response | null> {
     const id = request.id;
     const params = request.params ?? {};
 
@@ -679,6 +714,15 @@ export class McpServer {
             ? (clientInfo as Record<string, unknown>)["version"]
             : undefined;
         this.clientVersion = typeof clientVersion === "string" ? clientVersion.slice(0, 64) : null;
+        // GW1: this store has had a client that can't hold the night's chain; once, and it stays (a deploy
+        // forgets the door's connections, not this). Only then is an unknown connection's wake kept quiet.
+        if (runsNoNightChain(this.clientName) && !this.observer) {
+          try {
+            if (this.counterpart.store.getMeta(NO_NIGHT_CHAIN_SEEN_KEY) === undefined) this.counterpart.store.setMeta(NO_NIGHT_CHAIN_SEEN_KEY, String(this.nowFn()));
+          } catch {
+            /* a lost mark is the old fallback, never a failed initialize */
+          }
+        }
         // A server LAUNCHED as another chat host keeps it (2026-10-26): claude.ai's
         // remote client may say `claude-ai` too, which is Desktop's chat's name.
         const launchedChat = this.desktop && this.host !== DESKTOP_HOST;
@@ -718,7 +762,7 @@ export class McpServer {
         return id === undefined ? null : success(id, {});
       case "tools/list": {
         if (id === undefined) return null;
-        const tools = toolDefinitions(this.host);
+        const tools = toolDefinitions(this.host, this.transcriptsOffered() ? withTranscripts : undefined);
         this.emit("mcp.tools.list", undefined, { tools: tools.length });
         return success(id, { tools });
       }
@@ -1846,7 +1890,7 @@ export class McpServer {
    */
   private deleteMemoryTool(args: Record<string, unknown>): ToolResult {
     if (this.observer) return this.standDown("delete_memory");
-    const out = this.removeOutcome({ id: args["id"], undo: args["undo"] });
+    const out = this.removeOutcome({ id: args["id"], undo: args["undo"], now: args["now"] });
     const detail = out["detail"];
     const said = typeof detail === "string" ? { ...out, detail: detail.replace(/^remove needs/, "delete_memory needs") } : out;
     return this.result({ tool: "delete_memory", ...said }, out["ok"] !== true);
@@ -2041,8 +2085,8 @@ export class McpServer {
     // here, beside the date, since a done with a passed date keeps it as
     // occurredOn instead (SO1 step 2).
     const doneAt = doneDateAsOccurred(args, datedRead, readWriteFacts(args, this.today()), this.today());
-    const dated = doneAt.dated;
     const facts = doneAt.facts;
+    const dated = doneAt.dated;
     // Unbound, the note is filed under the session this server's host is
     // running here, found by its process (2026-10-01, `hostSession`), and
     // under nobody only when that is not exact.
@@ -2096,6 +2140,8 @@ export class McpServer {
         at: this.today(),
         ownSpanHash,
         facts: reader.facts,
+        // Who said it decides how it speaks (P8 lane W): an unreadable saidBy is not the owner.
+        ...(saidByUnread(facts) ? { saidByUnread: true } : {}),
         ...(reader.readerMeta === undefined ? {} : { readerMeta: reader.readerMeta }),
         ...(tags.sent === undefined ? {} : { tags: tags.sent }),
         // What it is about sets an unclaimed memory's default floor (2026-10-10).
@@ -2132,9 +2178,11 @@ export class McpServer {
       ...(traits.inputs.length > 0 && this.readerHost() ? this.readerKeeps(deposit, "traits") : this.recordTraits(deposit, traits.inputs, model)),
       ...(args["story"] === true && this.readerHost() ? this.readerKeeps(deposit, "story") : this.recordStory(deposit, args["story"])),
       ...reminderEcho(deposit, dated, this.today()),
+      ...quietedEcho(deposit),
       ...noneEndedEcho(deposit, ended),
       ...titleEcho(deposit, TITLE_ASKED_NOTE),
-      ...undatedReminderWarning(deposit, dated, args["title"], text),
+      ...this.dateHintOf(deposit, dated, args["title"], text, facts.sent.status),
+      ...this.sameDatedOf(deposit, dated, [], session),
       ...factsEcho(deposit, facts),
       ...tagsEcho(deposit, tags),
       ...this.settledOf(deposit, args["how"] !== undefined),
@@ -2319,7 +2367,10 @@ export class McpServer {
     try {
       if (id.length === 0) return { ok: false, reason: "remove-malformed", detail: "remove needs the memory's id: {id}, or {id, undo: true}." };
       if (undoArg !== undefined && typeof undoArg !== "boolean") return { ok: false, reason: "remove-malformed", detail: "undo is true or false." };
+      const nowArg = arg["now"];
+      if (nowArg !== undefined && typeof nowArg !== "boolean") return { ok: false, reason: "remove-malformed", detail: "now is true or false." };
       const undo = undoArg === true;
+      const cutNow = nowArg === true && !undo;
       // A NIGHT HAS NOBODY TO SEE THE ANSWER, so the window's premise — a
       // person who reads "deleted" and can say "undo that" — fails by design.
       // The local night's two marks; hosted's nights come through the
@@ -2346,7 +2397,11 @@ export class McpServer {
           return { ok: false, reason: out.reason, detail: detail[out.reason] ?? out.reason };
         }
         this.dropHeldNotice(id);
-        return { ok: true, reason: out.reason, id, title: out.title, note: `Back: "${out.title}" is a memory again, as it was.` };
+        // WHAT WAS WRITTEN ABOUT IT (DEL1): the wake shows those sentences again; what was cut stays cut, and says so.
+        const said = undoMentionWords(this.counterpart.dropMentionsOf(id));
+        // Back in the wake at the next turn-end's render (WS1): nothing was shown that should not be.
+        markWakeBehind(store, "removal");
+        return { ok: true, reason: out.reason, id, title: out.title, note: `Back: "${out.title}" is a memory again, as it was.${said === null ? "" : ` ${said}`}` };
       }
       // HOSTED'S NIGHTS RUN IN THE PERSON'S CHAT (HN1), so the env marks
       // above never see them: while this store has a dream begun and not yet
@@ -2392,7 +2447,27 @@ export class McpServer {
           // The timer's index only: the local worker's sweep reads the store itself.
         }
       }
-      if (out.reason === "held") this.noteHeld(id, out.title);
+      // WHERE ELSE IT IS MENTIONED (DEL1, 2026-12-10): my page, chapter
+      // summaries, handoffs, found while its words can still be read and
+      // recorded by place and sentence key (never words), so the wake leaves
+      // them out from now on and the night rewrites them. "Remove it now"
+      // (`now`) cuts them at once — on a second ask too, a turn later.
+      const mentioned = this.counterpart.recordMentionsOf(id, store.heldProse(id));
+      const cut = cutNow ? this.counterpart.cutMentions({ ids: [id], by: "session", night: false, session: this.session }) : null;
+      this.emit("mcp.remember.remove.mentions", id, { places: mentionCount(mentioned), cut: cut === null ? false : cut.items > 0 });
+      if (out.reason === "already-held" && cut !== null && cut.items > 0) this.republishWake();
+      if (out.reason === "held") {
+        this.noteHeld(id, out.title);
+        this.republishWake();
+        // WHAT ELSE HOLDS ITS WORDS BESIDE THE STORE (WS2, 2026-12-09), as the
+        // console's removal chases them: the turn lane's cached lists, and the
+        // sidebar's status file (local only: hosted writes none).
+        forgetOwedItems(store);
+        if (this.removalOpts.erasedBy !== "hosted") {
+          const sidebar = chaseSidebarStatus(store.dir, id);
+          if (sidebar !== null) this.emit("mcp.remember.remove.sidebar", id, { chased: sidebar.chased });
+        }
+      }
       const zone = store.zone();
       return {
         ok: true,
@@ -2401,10 +2476,36 @@ export class McpServer {
         title: out.title,
         written: localDate(out.createdAt, zone),
         erasedAfter: new Date(out.erasableAt).toISOString(),
-        note: deletedNote(out.title, this.removalOpts.erasedBy ?? "local"),
+        note: [
+          deletedNote(out.title, this.removalOpts.erasedBy ?? "local"),
+          mentionWords(mentioned, { cut: cut !== null && cut.items > 0, here: this.scope, nightRuns: this.counterpart.dreams.setting() !== "off", pageWaits: cut?.pageWaits === true }),
+        ]
+          .filter((x): x is string => x !== null)
+          .join(" "),
+        ...(mentionCount(mentioned) === 0 ? {} : { alsoMentioned: mentionPlaces(mentioned, { here: this.scope }) }),
+        ...(cut === null ? {} : { cut: { page: cut.page, summaries: cut.summaries, handoffs: cut.handoffs } }),
       };
     } catch (err) {
       return { ok: false, reason: "threw", detail: String((err as Error).message ?? err) };
+    }
+  }
+
+  /**
+   * THE WAKE COMPOSED AGAIN AT ONCE AFTER A DELETE (WS1, 2026-12-09): the
+   * published bundle was composed before the hold and may carry the memory's
+   * words. Every reader already reads past it (`self/index.ts#briefingStale`);
+   * this republishes it under the ceiling it was composed for, one render
+   * (no model), so they need not. Never fails the delete: what threw is a ring
+   * event, and the next turn-end renders.
+   */
+  private republishWake(): void {
+    try {
+      const store = this.counterpart.store;
+      // No bundle published yet (as the console's removal): nothing carries its words, nothing to compose again.
+      if (store.getMeta(BRIEFING_KEY) === undefined) return;
+      this.counterpart.refreshWake({ at: localDate(this.nowFn(), store.zone()), trigger: "removal" });
+    } catch (err) {
+      this.emit("mcp.remember.remove.wake.failed", undefined, { code: err instanceof Error ? err.name : "UNKNOWN" });
     }
   }
 
@@ -2723,6 +2824,69 @@ export class McpServer {
   }
 
   /**
+   * ONE OBLIGATION, ONE DATED MEMORY (P8 lane W, 2026-12-06,
+   * `core/date-hint.ts`): a write that sets a NEW `eventDate` (not a revision)
+   * lists its nearby memories whose date is not past and within
+   * `SAME_DATED_TUNABLES.NEAR_DAYS` of its own, at most `SHOWN`, with
+   * `SAME_DATED_HINT`. Nothing is merged here. Each
+   * write that listed any is counted. Empty when none.
+   */
+  private sameDatedOf(deposit: DepositResult, dated: ReminderRead, siblings: readonly string[], session: string | null): Record<string, unknown> {
+    try {
+      if (!SAME_DATED_TUNABLES.ON || !deposit.deposited || deposit.memoryId === null || "refused" in dated) return {};
+      if (typeof dated.fields.eventDate !== "string") return {};
+      if ((deposit.proposal?.updates?.declared ?? null) !== null || deposit.reminder?.from !== undefined) return {};
+      const mine = daySpan(dated.fields.eventDate);
+      if (mine === null) return {};
+      const store = this.counterpart.store;
+      const today = this.today();
+      const near = SAME_DATED_TUNABLES.NEAR_DAYS;
+      const exclude = [deposit.memoryId, ...siblings];
+      const out: { id: string; title: string | null; eventDate: string }[] = [];
+      for (const n of this.counterpart.writeNeighbours(deposit.memoryId, { exclude, session, limit: CONTRADICTION_TUNABLES.NEIGHBOURS_PER_CALL })) {
+        if (out.length >= SAME_DATED_TUNABLES.SHOWN) break;
+        const row = store.row(n.id);
+        if (row === undefined || row.archived === 1 || row.event_date === null) continue;
+        const theirs = daySpan(row.event_date);
+        // Not past, and within NEAR_DAYS of this write's date: another day is another obligation.
+        if (theirs === null || theirs.last < today) continue;
+        if (mine.first > addDays(theirs.last, near) || theirs.first > addDays(mine.last, near)) continue;
+        out.push({ id: n.id, title: n.title ?? lineOf({ body: row.body }), eventDate: row.event_date });
+      }
+      if (out.length === 0) return {};
+      const id = deposit.memoryId;
+      if (!this.counterpart.observer) {
+        this.telemetry(() => void store.appendEvent({ name: SAME_DATED_SHOWN_EVENT, day: store.livedDay(), ref: id, payload: { ids: out.map((o) => o.id) } }));
+      }
+      this.markSeen(out.map((o) => o.id));
+      return { sameDated: out, sameDatedHint: SAME_DATED_HINT };
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * A DAY AHEAD THE WRITE NAMES BUT DOES NOT CARRY (2026-12-06, P8 lane P0,
+   * `core/date-hint.ts`): an entry stored with no `eventDate` whose title or
+   * text names a calendar day still ahead comes back with `dateHint` naming
+   * it, and the writer decides — nothing is dated here. Said in place of the
+   * older `reminderHint` when both would be (one hint, the more exact one);
+   * that one still answers for weekday words ("remind me Friday"). Each entry
+   * shown one is counted. Empty when none.
+   */
+  private dateHintOf(deposit: DepositResult, dated: ReminderRead, title: unknown, text: unknown, sentStatus: unknown): Record<string, unknown> {
+    const older = undatedReminderWarning(deposit, dated, title, text);
+    if ("refused" in dated || !deposit.deposited || deposit.memoryId === null) return older;
+    if ("eventDate" in dated.fields || deposit.reminder !== undefined) return older;
+    const status = typeof sentStatus === "string" ? sentStatus : (deposit.facts?.status ?? null);
+    const days = dateHints({ title, text, status }, this.today());
+    if (days.length === 0) return older;
+    const id = deposit.memoryId;
+    if (!this.counterpart.observer) this.telemetry(() => void noteDateHintShown(this.counterpart.store, id, days));
+    return { dateHint: dateHintNote(id, days), dateHintDays: days.map((d) => d.day) };
+  }
+
+  /**
    * THE SLOT THE DETECTOR PROPOSED for a write (2026-10-11, Group 2): the
    * older memory, by id and title, and the ask — settle it now or let the
    * dream. Empty when none was proposed.
@@ -2833,6 +2997,12 @@ export class McpServer {
     const night = this.nightAliases();
     const args = night === null ? asSent : (night.resolveIn(asSent, RECALL_ID_KEYS) as Record<string, unknown>);
     const handle = args["handle"];
+    // PAST SESSIONS' WORDS (P8 lane S, 2026-12-06): the `transcripts` mode and
+    // its two handles, before any other handle or mode is read.
+    // Only where it is offered: anywhere else these calls answer exactly as
+    // before (a memory titled "transcripts" opens by its handle; the mode is unknown).
+    const logAsk = this.transcriptsOffered() ? transcriptsAsk(args) : null;
+    if (logAsk !== null) return this.transcriptsTool(args, logAsk);
     // THE LAST EXCHANGE (2026-10-11): a read of this directory's span buffer.
     // It stands down under observer like the rest of recall (G5, review of #392).
     if (typeof handle === "string" && handle.trim().toLowerCase() === LAST_EXCHANGE_HANDLE && args["question"] === undefined && args["ids"] === undefined) {
@@ -2997,6 +3167,45 @@ export class McpServer {
       result.reason === "closed-to-the-night" ||
       result.reason === "ids-too-many";
     return this.result(payload, bad);
+  }
+
+  /**
+   * Is `recall`'s `transcripts` mode offered here (P8 lane S)? Only when the
+   * entry point handed in a wiring, to a Claude Code client (never Desktop,
+   * claude.ai or Codex, whose host this server may become at `initialize`),
+   * and never under observer.
+   */
+  private transcriptsOffered(): boolean {
+    return this.transcripts !== null && this.host === DEFAULT_HOST && !this.observer;
+  }
+
+  /**
+   * `recall` asking past sessions' words (P8 lane S, `mcp/transcripts.ts`).
+   * Reads only, like `last exchange`: no memory, no credit, no seen set; one
+   * ring event with the kind of ask and the outcome, never the question. Reached
+   * only where it is offered; a night run's session is refused.
+   */
+  private transcriptsTool(args: Record<string, unknown>, ask: "search" | "list" | "log"): ToolResult {
+    if (this.nightReading()) {
+      this.emit("mcp.recall.transcripts", undefined, { ask, reason: "night" });
+      return this.result({ path: "transcripts", reason: "closed-to-the-night", detail: "A night run reads memories, not the log." }, true);
+    }
+    const out = transcriptsRecall(
+      {
+        option: this.transcripts as TranscriptsOption,
+        dataDir: this.counterpart.store.dir,
+        buffer: this.counterpart.spans,
+        store: this.counterpart.store,
+        ...(this.scopesFile === null ? {} : { scopesFile: this.scopesFile }),
+        scope: this.scope ?? null,
+        zone: this.counterpart.store.zone(),
+        now: this.nowFn(),
+        session: this.session ?? this.hostSession(),
+      },
+      args,
+    );
+    this.emit("mcp.recall.transcripts", undefined, { ask, reason: String(out.payload["reason"] ?? "") });
+    return this.result(out.payload, out.bad);
   }
 
   /**
@@ -3173,6 +3382,7 @@ export class McpServer {
           ...(c.every === null ? {} : { every: c.every }),
           ...(c.settles === null ? {} : { settlesWhen: c.settles }),
           ...(c.folder === null ? {} : { folder: placeWords(c.folder, among) }),
+          ...this.updatedField(c.id),
         }));
     const today = shown(list.today);
     const overdue = shown(list.overdue);
@@ -3195,7 +3405,7 @@ export class McpServer {
         note:
           total === 0
             ? "Nothing dated is coming up here."
-            : "What's due: today, then overdue (what's owed, newest first), then passed (dated facts whose day went by, nobody owing them; newest first), then later (soonest first), this folder's and what's about you or the owner; then other folders'. Recall an id to read it whole.",
+            : `What's due: today, then overdue (what's owed, newest first), then passed (dated facts whose day went by, nobody owing them; newest first), then later (soonest first), this folder's and what's about you or the owner; then other folders'. Recall an id to read it whole. ${UPDATED_NOTE}`,
       },
       false,
     );
@@ -3274,6 +3484,15 @@ export class McpServer {
     );
   }
 
+  /**
+   * `updated: "YYYY-MM-DD"` for an open or state memory (P8 §4, `core/updated.ts`):
+   * the day of its last authored write, not a confirmation. {} for anything else.
+   */
+  private updatedField(id: string): { updated?: string } {
+    const d = updatedDay(this.counterpart.store, id);
+    return d === null ? {} : { updated: d };
+  }
+
   private stillOpenTool(page: number, routed: boolean, closed: ReadonlySet<string> = NOTHING_CLOSED): ToolResult {
     // For this folder, as its wake reads it (O2, 2026-10-26): its own first,
     // the personal ones after, another folder's work not listed or counted;
@@ -3306,6 +3525,8 @@ export class McpServer {
         path: "handle",
         reason: "still-open",
         handle: STILL_OPEN_HANDLE,
+        // The check-before-advising line (P8 §4), where a transcript source exists.
+        ...(this.transcriptsOffered() ? { check: CHECK_LOG_LINE } : {}),
         ...(routed ? { routed: "a facts question asking what is still open is answered by this handle" } : {}),
         total: items.length,
         page: at,
@@ -3315,6 +3536,7 @@ export class McpServer {
           id: i.id,
           title: i.title,
           touched: touched(i.livedDaysSinceTouched),
+          ...this.updatedField(i.id),
           ...(i.reconsidering === true ? { reconsidering: "a core memory being reconsidered: keep or retire it" } : {}),
           ...(i.date === undefined ? {} : { date: i.date }),
           ...(i.settlesWhen === undefined ? {} : { settlesWhen: i.settlesWhen }),
@@ -3337,12 +3559,13 @@ export class McpServer {
                 ...(c.every === undefined ? {} : { every: c.every }),
                 ...(c.overdue === true ? { overdue: true } : {}),
                 ...(c.passed === true ? { passed: true } : {}),
+                ...this.updatedField(c.id),
               })),
             }),
         note:
           (items.length === 0
             ? "Nothing is still open."
-            : `${carried === 0 ? `Nothing open is carried in the wake's "Still open" now.` : `What "Still open" carries, in the wake's order: what is live first, newest touched first.`}${at < pages ? ` More on page ${String(at + 1)} (page: ${String(at + 1)}).` : ""} Recall an id to read it whole. A lived day is a day the memory was in use.`) +
+            : `${carried === 0 ? `Nothing open is carried in the wake's "Still open" now.` : `What "Still open" carries, in the wake's order: what is live first, newest touched first.`}${at < pages ? ` More on page ${String(at + 1)} (page: ${String(at + 1)}).` : ""} Recall an id to read it whole. A lived day is a day the memory was in use. ${UPDATED_NOTE}`) +
           parkedNote +
           (maybeShown === 0
             ? ""
@@ -3401,7 +3624,7 @@ export class McpServer {
       // The window's best matches from before it (TW1) are shown with their
       // words, as results are: seen and quotable, so in `ids` too.
       // Only when the answer kept them: dropped for room, they were not shown (review of #904).
-      ids = [...r.memories, ...(rendered.fromBeforeShown ? (r.fromBefore?.items ?? []) : [])].map((m) => m.id);
+      ids = [...r.memories.map((m) => m.id), ...rendered.fromBeforeIds];
       body = {
         matched: r.matched,
         page: r.page,
@@ -3421,7 +3644,9 @@ export class McpServer {
         shown: r.memories.length,
         faded: r.faded,
         page: r.page,
-        ...(r.time === null ? {} : { time: r.time.soft === true ? "soft" : (r.time.anchor?.kind ?? "window") }),
+        ...(r.time === null
+          ? {}
+          : { time: r.time.soft === true ? "soft" : r.time.thin !== undefined ? "thin" : r.fromBefore?.early !== undefined ? "early" : (r.time.anchor?.kind ?? "window") }),
         ...(r.tail.length === 0 ? {} : { tail: r.tail.map((t) => t.id) }),
       };
     } else {
@@ -4080,7 +4305,16 @@ export class McpServer {
     const claudeAi = this.host === CLAUDE_AI_HOST;
     const dream = claudeAi || night || defer ? null : this.wakeDreamLine(input);
     // A host that runs nights itself (`nights: "host"`, JS1): no line, no claim.
-    const nightLine = claudeAi && !night && this.nights === "first-chat" ? this.claudeAiNight(input, defer ? commits : null) : null;
+    // A client whose chat can't hold the night's chain (GW1): one plain line, no claim. Never the hooks door's (`defer`).
+    const noChain = !defer && runsNoNightChain(this.callClient === undefined ? this.clientName : this.callClient);
+    // A connection the door doesn't know (it restarted since that client's `initialize`), on a store that has
+    // had such a client (`NO_NIGHT_CHAIN_SEEN_KEY`): it could be one, so nothing of the night and no claim; the
+    // next freshly initialized chat gets it. A store that never had one keeps the fallback (claude.ai keeps
+    // its connection ids all day, remote NOTES), deploy or not.
+    const unknown = !noChain && !defer && this.callUnknownConnection && this.noNightChainSeen();
+    const firstChat = claudeAi && !night && this.nights === "first-chat";
+    if (unknown && firstChat) this.quietUnknownNight(input);
+    const nightLine = firstChat && !unknown ? this.claudeAiNight(input, defer ? commits : null, noChain) : null;
     // Deferred: no share (carrying it is its claim, and builds its words), so a later `wake` carries it.
     const share = night || defer ? null : this.wakeShareLine(input);
     // A CHAT'S DELETES STILL HELD (HD1): counted, never titled — titles would
@@ -4158,7 +4392,7 @@ export class McpServer {
       bytes: Buffer.byteLength(text, "utf8"),
       plain: told.length,
       spawned: spawn.started,
-      dream: dream !== null || nightLine !== null,
+      dream: dream !== null || (nightLine !== null && !noChain),
       share: share !== null,
       night,
       notices: notices.length,
@@ -4240,12 +4474,39 @@ export class McpServer {
    * `deferTo` (`hookWake`, PLG1): the line is built from the offer and the claim waits there, for the hook's
    * commit; an offer another chat already claimed is still null here, as before.
    */
-  private claudeAiNight(input: SessionInput, deferTo: (() => void)[] | null = null): string | null {
+  /** Has this store had a client in `NO_NIGHT_CHAIN_CLIENTS` (GW1)? Never throws (false). */
+  private noNightChainSeen(): boolean {
+    try {
+      return this.counterpart.store.getMeta(NO_NIGHT_CHAIN_SEEN_KEY) !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  /** An unknown connection's wake on such a store (GW1): said nothing, claimed nothing; logged when a night is owed. */
+  private quietUnknownNight(input: SessionInput): void {
+    if (this.observer || input.at === undefined) return;
+    try {
+      const offer = this.counterpart.dreams.offer({ at: input.at, session: input.sessionId });
+      if (offer !== null && offer.setting !== "off") this.emit("mcp.wake.dream", input.sessionId, { told: false, reason: "unknown-connection" });
+    } catch {
+      /* a log line, never a wake */
+    }
+  }
+
+  private claudeAiNight(input: SessionInput, deferTo: (() => void)[] | null = null, noChain = false): string | null {
     if (this.observer || input.at === undefined) return null;
     try {
       const dreams = this.counterpart.dreams;
       const offer = dreams.offer({ at: input.at, session: input.sessionId });
       if (offer === null || offer.setting === "off") return null;
+      // GW1 (2026-12-05): a client that can't hold the chain (`hosts.ts#NO_NIGHT_CHAIN_CLIENTS`) is told
+      // nothing to run, on auto or ask, and CLAIMS NOTHING: `offer` is a read, so the day stays another
+      // host's first chat's to run.
+      if (noChain) {
+        this.emit("mcp.wake.dream", input.sessionId, { told: false, reason: "client-no-chain", setting: offer.headless ? "auto" : "ask" });
+        return NO_CHAIN_NIGHT_LINE;
+      }
       if (deferTo !== null) deferTo.push(() => void dreams.claimOffer(offer));
       else if (!dreams.claimOffer(offer)) {
         this.emit("mcp.wake.dream", input.sessionId, { told: false, reason: "claimed-elsewhere" });

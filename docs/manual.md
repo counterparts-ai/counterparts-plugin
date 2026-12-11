@@ -37,9 +37,11 @@ Offer a phrase when it fits: "Remember this", "That's wrong", "Remind me Thursda
 
 - The `scope` tool reads the setting for this folder with no `mode`, and sets it with `mode` `on`, `observer`, `off`, `pause` or `resume`. Set it when the person says so, not on a guess.
 - Off: the hooks write nothing and read nothing here, and every tool but `scope` refuses. Paused is off until they say to resume; it has no timer. `resume` goes back to what it was before, or on.
+- A pause is enforced in capture and asked of you: what is typed or delivered while it lasts is not saved, even when its turn ends after the resume, and the first ask after a resume says so, with the times. Leave what was said while paused out of `session_end` and `remember`. Two gaps: a task notice Claude Code only writes to the transcript is saved with the turn before it, and a pause and resume inside one running turn don't hold.
 - A setting covers the folder and everything under it; the nearest setting wins. Nothing set means on.
 - From a terminal: `counterparts scope .` shows this folder's setting, and `counterparts scope . --off` (or `--pause`, `--resume`, `--on`) sets it. `counterparts scope --list` prints every setting.
 - The `scope` tool's `updates` turns the update reminder off when they say stop reminding them about updates.
+- [local] Past sessions' own words, where a Claude Code session offers it: `recall` with mode "transcripts" searches what was said in this project's past sessions (its git repository with its worktrees, or else this folder alone; the home folder sees only itself) (log text, dated; the newer statement wins over an older one, whichever side holds it), handle "transcripts" lists them, and a handle log:SESSION#FROM-TO reads a stretch. It sees this project only unless "everywhere" is set under "transcripts" in claude-code.json. On the npm install it also reads Claude Code's own transcripts on this computer, after a one-time notice; `counterparts transcripts --off` stops that, `counterparts transcripts --drop` deletes the search copy.
 
 [hosted] One account is one memory, with no folders. The `scope` tool pauses it or turns it off, for every claude.ai chat, and back on. Paused lasts until they say to resume (`mode: "resume"`).
 
