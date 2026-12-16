@@ -227,11 +227,11 @@ export function onboardingView(store: MetaReader): OnboardingView {
  * a person who said "later", or never answered, was never asked which folders
  * count either). `on` is the session's local date.
  */
-export function meetPending(store: MetaReader, on: string): boolean {
+export function meetPending(store: MetaReader, on: string, days: number = MEET_OFFER_DAYS): boolean {
   const s = meetState(store);
   if (s !== "not_started" && s !== "offered" && s !== "later") return false;
   const last = lastOffer(store);
-  return last === null || last.days < MEET_OFFER_DAYS || last.on >= on;
+  return last === null || last.days < days || last.on >= on;
 }
 
 /**
@@ -245,6 +245,15 @@ export function meetPending(store: MetaReader, on: string): boolean {
  * never again unless they ask.
  */
 export const MEET_OFFER_DAYS = 2;
+
+/**
+ * ON HOSTED, ONE DAY (DIR3b, 2026-12-15, the directory policy recheck: ONB1
+ * rolled back on the claude.ai surface only). The first offer, with its
+ * introduction, and never again unasked; a person asking to meet, or `meet`
+ * called, still works. Passed as `days` to `offerDue` and `meetPending` by a
+ * claude.ai host (`lifecycle.ts`); every local host keeps `MEET_OFFER_DAYS`.
+ */
+export const HOSTED_MEET_OFFER_DAYS = 1;
 
 /** The last offer, or null; `days` is how many calendar days it has been made on. */
 export function lastOffer(store: MetaReader): { on: string; session: string; days: number } | null {
@@ -285,12 +294,12 @@ export function noteOffered(store: MetaStore, input: { on: string; session: stri
  * EARLIER day — the person never answered — is moved to `later` here, so the
  * mod, which reads the state, sees a meeting it may offer again.
  */
-export function offerDue(store: MetaStore, input: { on: string; session: string }): { due: boolean; state: MeetState } {
+export function offerDue(store: MetaStore, input: { on: string; session: string; days?: number }): { due: boolean; state: MeetState } {
   const state = settleOffer(store, input.on);
   const last = lastOffer(store);
   if (state !== "not_started" && state !== "later") return { due: false, state };
   if (last !== null && (last.session === input.session || last.on >= input.on)) return { due: false, state };
-  if (last !== null && last.days >= MEET_OFFER_DAYS) return { due: false, state };
+  if (last !== null && last.days >= (input.days ?? MEET_OFFER_DAYS)) return { due: false, state };
   return { due: true, state };
 }
 

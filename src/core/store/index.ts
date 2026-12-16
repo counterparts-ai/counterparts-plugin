@@ -1637,7 +1637,8 @@ export class Store {
     id: string,
     patch: {
       body?: string;
-      title?: string;
+      /** A new title, or `null` to take it off (DEL2: a title that quoted a deleted memory). */
+      title?: string | null;
       meta?: Record<string, unknown>;
       learnedOn?: string;
       happenedOn?: string;
@@ -1659,6 +1660,13 @@ export class Store {
        * one stale read (the starter memories' one-time revision, HD1).
        */
       unless?: (row: { title: string | null; body: string; revision: number; archived: number; superseded_by: string | null }) => boolean;
+      /**
+       * `false`: the row's `updated_at` stays as it was (DEL2). For a change
+       * that is not new writing — a title taken off, or put back, because of a
+       * deleted memory — so a chapter written days ago does not read as
+       * written today. The version row is written all the same.
+       */
+      touch?: boolean;
     },
   ): number {
     const out = this.mutate("revise", () => {
@@ -1704,7 +1712,8 @@ export class Store {
         body: patch.body ?? prior.body,
         meta: patch.meta ? { ...prior.meta, ...patch.meta } : prior.meta,
       };
-      if (patch.title !== undefined) next.title = patch.title;
+      if (patch.title === null) delete next.title;
+      else if (patch.title !== undefined) next.title = patch.title;
       if (patch.learnedOn !== undefined) next.learnedOn = patch.learnedOn;
       if (patch.happenedOn !== undefined) next.happenedOn = patch.happenedOn;
       if (eventDate === null) delete next.eventDate;
@@ -1744,7 +1753,7 @@ export class Store {
         next.happenedOn ?? null,
         next.eventDate ?? null,
         model,
-        at,
+        patch.touch === false ? row.updated_at : at,
         occurredOn,
         saidBy,
         status,
@@ -3044,7 +3053,7 @@ export class Store {
      * settle is over to the one that holds — two in-place revisions, the meta
      * patches computed by the caller (`prospective/`'s keys), in this transaction.
      */
-    reminder?: { from: string; fromMeta: Record<string, unknown>; to: string | null; eventDate: string; toMeta: Record<string, unknown> } | null;
+    reminder?: { from: string; fromMeta: Record<string, unknown>; to: string | null; eventDate: string; toMeta: Record<string, unknown>; holderMeta?: { id: string; meta: Record<string, unknown> } } | null;
     detail?: Record<string, unknown>;
   }): { pairId: string; seq: number } {
     const out = this.mutate("settleContradiction", () => {
@@ -3128,6 +3137,8 @@ export class Store {
         const m = input.reminder;
         if (m.to !== null) this.revise(m.to, { eventDate: m.eventDate, meta: m.toMeta, reason: "reminder-carried" });
         this.revise(m.from, { eventDate: null, meta: m.fromMeta, reason: m.to === null ? "reminder-spent" : "reminder-moved" });
+        // Not carried for another day named (DB4): the holder keeps the mode, undated.
+        if (m.holderMeta !== undefined) this.revise(m.holderMeta.id, { meta: m.holderMeta.meta, reason: "reminder-not-carried" });
       }
       if (input.archive !== undefined && input.archive !== null) {
         this.archive(input.archive.id, input.archive.reason);
@@ -4337,21 +4348,39 @@ export class Store {
    * is the general steer: simple, elegant working-memory mechanics over keeping
    * everything, and losing some history after a month or two is an acceptable
    * price. Our own store sets `retentionDays` high for debugging.
-   * `test/self-page.test.ts` makes the cost visible on the self page, which is
-   * where an owner would feel it first.
+   *
+   * **Except the self page** (owner, 2026-12-15: "yes keep all of those",
+   * reversing ruling 1 for the page): every old version of the page's row is
+   * kept, whatever its age, on every store, local and hosted. `pruned` counts
+   * only what went; `kept` counts the page versions the cutoff would have taken.
+   * `test/self-page.test.ts` proves it through the night's versions phase.
    */
   pruneSupersededVersions(): PruneReport {
     const report = this.mutate("pruneSupersededVersions", () => {
       const cutoffDay = this.livedDay() - this.retentionDays;
-      const doomed = this.ops.all<VersionRow>(
-        "SELECT * FROM versions WHERE version_day < ?",
+      // The self page's row keeps every version (owner, 2026-12-15): the row
+      // with `type = 'schema'`, `kind = 'self'`, `meta.role = 'page'`
+      // (`self/page.ts#SELF_PAGE_ROLE`, spelled here because store/ imports
+      // nothing from self/). One indexed lookup of at most a handful of rows.
+      const pageRows = `SELECT id FROM memories WHERE type = 'schema' AND kind = 'self'
+         AND json_valid(meta) AND json_extract(meta, '$.role') = 'page'`;
+      const doomed = this.ops.get<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM versions WHERE version_day < ? AND memory_id NOT IN (${pageRows})`,
+        cutoffDay,
+      )?.n ?? 0;
+      const kept = this.ops.get<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM versions WHERE version_day < ? AND memory_id IN (${pageRows})`,
+        cutoffDay,
+      )?.n ?? 0;
+      this.ops.run(
+        `DELETE FROM versions WHERE version_day < ? AND memory_id NOT IN (${pageRows})`,
         cutoffDay,
       );
-      this.ops.run("DELETE FROM versions WHERE version_day < ?", cutoffDay);
-      return { pruned: doomed.length, cutoffDay, retentionDays: this.retentionDays };
+      return { pruned: doomed, kept, cutoffDay, retentionDays: this.retentionDays };
     });
     this.emit("store.versions.pruned", undefined, {
       count: report.pruned,
+      kept: report.kept ?? 0,
       cutoffDay: report.cutoffDay,
       retentionDays: report.retentionDays,
     });

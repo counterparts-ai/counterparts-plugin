@@ -35,8 +35,12 @@ export const SPANS_SOURCE = "spans";
 
 interface Held {
   readonly folder: string;
-  readonly turns: TranscriptTurn[];
+  readonly spans: readonly Span[];
   readonly mark: string;
+  readonly firstAt: number;
+  readonly lastAt: number;
+  /** Distinct turn positions among the spans: the turns there will be, at most. */
+  readonly seqs: number;
 }
 
 /** One span as a turn, or null when nothing of it is log text. Pure. */
@@ -46,10 +50,9 @@ export function spanTurn(span: Span): TranscriptTurn | null {
   const words = span.kind === "conversation" ? ownerWords(raw) : redactSecrets(stripBoilerplate(raw).text).trim();
   const text = words === null ? null : logText(words);
   if (text === null) return null;
-  const from = typeof span.from === "number" && Number.isFinite(span.from) ? Math.max(0, Math.floor(span.from)) : 0;
   return {
     session: span.session,
-    seq: 2 * from + (span.kind === "assistant" ? 1 : 0),
+    seq: spanSeq(span),
     at: span.at,
     who: span.kind === "assistant" ? "me" : "owner",
     // The person's slice with host text taken out; a paste still reads as one.
@@ -60,12 +63,56 @@ export function spanTurn(span: Span): TranscriptTurn | null {
   };
 }
 
-/** The span buffer as a transcript source. Reads only. */
+/**
+ * Would this span make a turn? `spanTurn`'s test without the reply's secrets
+ * pass (redaction never empties a text), for the rare session two scopes hold:
+ * a scope whose spans are all host words or our own markers does not claim it.
+ */
+function spanHasText(span: Span): boolean {
+  const raw = typeof span.text === "string" ? span.text : "";
+  const words = span.kind === "conversation" ? ownerWords(raw) : stripBoilerplate(raw).text.trim();
+  return words !== null && logText(words) !== null;
+}
+
+/** A span's turn position: `2 × from` for the person's slice, `+ 1` for the reply. Pure. */
+function spanSeq(span: Span): number {
+  const from = typeof span.from === "number" && Number.isFinite(span.from) ? Math.max(0, Math.floor(span.from)) : 0;
+  return 2 * from + (span.kind === "assistant" ? 1 : 0);
+}
+
+/** A session's spans as turns, sorted, one per position. Where the text work (and its cost) is. */
+function turnsOf(spans: readonly Span[]): TranscriptTurn[] {
+  const byseq = new Map<number, TranscriptTurn>();
+  for (const span of spans) {
+    const t = spanTurn(span);
+    if (t !== null && !byseq.has(t.seq)) byseq.set(t.seq, t);
+  }
+  return [...byseq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+/**
+ * The span buffer as a transcript source. Reads only.
+ *
+ * **The listing does no text work (WK3, 2026-12-15).** A session's mark, folder
+ * and times come from its spans as stored; the text is made into turns
+ * (`ownerWords`, `redactSecrets`, `logText`) only when `turns()` asks, i.e.
+ * when the index reads that session. Made for every session on every listing,
+ * it cost ~4.8 s a run on the author's store (~10,000 spans, ~15 MB, nearly
+ * all of it `redactSecrets`), which spent the worker's whole budget before the
+ * first read: the index never filled. So a listed session may turn out to hold
+ * no log text (all host words or our own markers), and its times count spans
+ * whose text is dropped (the index stores those times, and lists only sessions
+ * with turns). A session two scopes hold is the one case checked at listing:
+ * the first scope whose spans hold log text claims it (`spanHasText`, no
+ * secrets pass), as before.
+ */
 export function spanTranscripts(buffer: SpanBuffer): TranscriptSource {
   let loaded: Map<string, Held> | null = null;
   const load = (): Map<string, Held> => {
     if (loaded !== null) return loaded;
     const out = new Map<string, Held>();
+    const perScope: { scope: string; bySession: Map<string, Span[]> }[] = [];
+    const scopesOf = new Map<string, number>();
     for (const scope of buffer.scopes()) {
       const seen = new Set<string>();
       const bySession = new Map<string, Span[]>();
@@ -73,34 +120,33 @@ export function spanTranscripts(buffer: SpanBuffer): TranscriptSource {
         if (typeof s.session !== "string" || s.session.length === 0 || seen.has(s.hash)) continue;
         if (s.kind !== "conversation" && s.kind !== "assistant") continue;
         seen.add(s.hash);
-        bySession.set(s.session, [...(bySession.get(s.session) ?? []), s]);
+        const list = bySession.get(s.session);
+        if (list === undefined) bySession.set(s.session, [s]);
+        else list.push(s);
       }
+      for (const session of bySession.keys()) scopesOf.set(session, (scopesOf.get(session) ?? 0) + 1);
+      perScope.push({ scope, bySession });
+    }
+    for (const { scope, bySession } of perScope) {
       for (const [session, spans] of bySession) {
         if (out.has(session)) continue;
-        const byseq = new Map<number, TranscriptTurn>();
-        for (const span of spans) {
-          const t = spanTurn(span);
-          if (t !== null && !byseq.has(t.seq)) byseq.set(t.seq, t);
-        }
-        const turns = [...byseq.values()].sort((a, b) => a.seq - b.seq);
-        if (turns.length === 0) continue;
-        const mark = `${String(spans.length)}:${hashText(spans.map((s) => s.hash).sort().join(","))}`;
-        out.set(session, { folder: scope, turns, mark });
+        // Two scopes hold it (rare): one with no log text leaves it to the next.
+        if ((scopesOf.get(session) ?? 0) > 1 && !spans.some(spanHasText)) continue;
+        const ats = spans.map((x) => x.at);
+        const mark = `${String(spans.length)}:${hashText(spans.map((x) => x.hash).sort().join(","))}`;
+        out.set(session, { folder: scope, spans, mark, firstAt: Math.min(...ats), lastAt: Math.max(...ats), seqs: new Set(spans.map(spanSeq)).size });
       }
     }
     loaded = out;
     return out;
   };
-  const info = (session: string, h: Held): TranscriptSession => {
-    const ats = h.turns.map((t) => t.at);
-    return { session, src: SPANS_SOURCE, folder: h.folder, firstAt: Math.min(...ats), lastAt: Math.max(...ats), turns: h.turns.length, mark: h.mark };
-  };
+  const info = (session: string, h: Held): TranscriptSession => ({ session, src: SPANS_SOURCE, folder: h.folder, firstAt: h.firstAt, lastAt: h.lastAt, turns: h.seqs, mark: h.mark });
   return {
     id: SPANS_SOURCE,
     sessions(window) {
       const out: TranscriptSession[] = [];
       for (const [session, h] of load()) {
-        if (h.turns.some((t) => (window?.since === undefined || t.at >= window.since) && (window?.until === undefined || t.at < window.until))) out.push(info(session, h));
+        if (h.spans.some((t) => (window?.since === undefined || t.at >= window.since) && (window?.until === undefined || t.at < window.until))) out.push(info(session, h));
       }
       return out.sort((a, b) => a.firstAt - b.firstAt || (a.session < b.session ? -1 : a.session > b.session ? 1 : 0));
     },
@@ -111,7 +157,7 @@ export function spanTranscripts(buffer: SpanBuffer): TranscriptSource {
     turns(session, read) {
       const h = load().get(session);
       if (h === undefined) return [];
-      const picked = h.turns.filter(
+      const picked = turnsOf(h.spans).filter(
         (t) =>
           (read?.fromSeq === undefined || t.seq >= read.fromSeq) &&
           (read?.toSeq === undefined || t.seq <= read.toSeq) &&

@@ -479,6 +479,22 @@ export interface RatingLaneStats {
   readonly scores: Readonly<Scores>;
   /** Rated memories also named in `drewOn` at that boundary, and how many of those scored 2 or 3. */
   readonly drewOn: { readonly rated: number; readonly high: number };
+  /**
+   * FR2 part A (2026-12-15): of the rated, how many said the line alone was
+   * enough (`yes`) or not (`no`), by score 0–3. Unknown is the rest — rated
+   * minus yes minus no: a rating sent without it, every row from before it,
+   * and every rolled day summarized before it (`lineEnoughOf`).
+   */
+  readonly lineEnough: { readonly yes: Readonly<Scores>; readonly no: Readonly<Scores> };
+}
+
+/** A lane's line-enough counts, read tolerantly: a report rolled before FR2 has none, and reads all unknown. */
+export function lineEnoughOf(l: RatingLaneStats): { yes: number; no: number; unknown: number } {
+  const sum = (x: unknown): number => (Array.isArray(x) ? x.reduce((n: number, v) => n + (typeof v === "number" && Number.isFinite(v) ? v : 0), 0) : 0);
+  const e = (l as { lineEnough?: { yes?: unknown; no?: unknown } }).lineEnough;
+  const yes = sum(e?.yes);
+  const no = sum(e?.no);
+  return { yes, no, unknown: Math.max(0, l.rated - yes - no) };
 }
 
 export interface RatingDay {
@@ -555,7 +571,7 @@ function laneSum(v: unknown): number {
  */
 export function probeRatings(rows: readonly ProbeRow[]): RatingReport {
   type Unit = { lane: RatingLane; turn: number | null };
-  type Score = { score: number; lane: RatingLane; drewOn: boolean };
+  type Score = { score: number; lane: RatingLane; drewOn: boolean; lineEnough?: boolean };
   const shownIn = new Map<string, Map<string, Unit>>();
   const askedIn = new Map<string, Set<string>>();
   const openedIn = new Map<string, Set<string>>();
@@ -618,10 +634,11 @@ export function probeRatings(rows: readonly ProbeRow[]): RatingReport {
       if (Array.isArray(list)) {
         for (const r of list) {
           if (r === null || typeof r !== "object") continue;
-          const e = r as { id?: unknown; score?: unknown; lane?: unknown; drewOn?: unknown };
+          const e = r as { id?: unknown; score?: unknown; lane?: unknown; drewOn?: unknown; lineEnough?: unknown };
           if (typeof e.id !== "string" || typeof e.score !== "number" || !Number.isInteger(e.score) || e.score < 0 || e.score > 3) continue;
           const lane = (RATING_LANES as readonly unknown[]).includes(e.lane) ? (e.lane as RatingLane) : "opened";
-          scores.set(e.id, { score: e.score, lane, drewOn: e.drewOn === true });
+          // A row from before FR2 part A has no `lineEnough`: unknown.
+          scores.set(e.id, { score: e.score, lane, drewOn: e.drewOn === true, ...(typeof e.lineEnough === "boolean" ? { lineEnough: e.lineEnough } : {}) });
         }
       }
       const unratedDrew = p["drewOnUnrated"];
@@ -634,9 +651,11 @@ export function probeRatings(rows: readonly ProbeRow[]): RatingReport {
     }
   }
 
-  type Mut = { shown: number; rated: number; scores: Scores; drewOn: { rated: number; high: number } };
+  type Mut = { shown: number; rated: number; scores: Scores; drewOn: { rated: number; high: number }; lineEnough: { yes: Scores; no: Scores } };
   const zeroLanes = (): Record<RatingLane, Mut> =>
-    Object.fromEntries(RATING_LANES.map((l) => [l, { shown: 0, rated: 0, scores: [0, 0, 0, 0], drewOn: { rated: 0, high: 0 } }])) as Record<RatingLane, Mut>;
+    Object.fromEntries(
+      RATING_LANES.map((l) => [l, { shown: 0, rated: 0, scores: [0, 0, 0, 0], drewOn: { rated: 0, high: 0 }, lineEnough: { yes: [0, 0, 0, 0], no: [0, 0, 0, 0] } }]),
+    ) as Record<RatingLane, Mut>;
   const byDay = new Map<string, { sessions: number; lanes: Record<RatingLane, Mut> }>();
   const totals = zeroLanes();
   const usage = { used: [0, 0, 0, 0] as Scores, ignored: [0, 0, 0, 0] as Scores, agree: 0, of: 0 };
@@ -671,6 +690,10 @@ export function probeRatings(rows: readonly ProbeRow[]): RatingReport {
           l.drewOn.rated += 1;
           if (s.score >= 2) l.drewOn.high += 1;
         }
+        if (s.lineEnough !== undefined) {
+          const side = s.lineEnough ? l.lineEnough.yes : l.lineEnough.no;
+          side[s.score] = (side[s.score] ?? 0) + 1;
+        }
       }
       // The used score: only an ambient showing a credit row judged.
       if (s === undefined || missed === undefined || u.turn === null || u.turn > through) continue;
@@ -688,7 +711,7 @@ export function probeRatings(rows: readonly ProbeRow[]): RatingReport {
         const m = lanes[l];
         // Loud lines show no id and are not asked for: no coverage, only what was rated.
         const coverage = l === "loud" || m.shown === 0 ? null : m.rated / m.shown;
-        const stats: RatingLaneStats = { shown: m.shown, rated: m.rated, coverage, scores: m.scores, drewOn: m.drewOn };
+        const stats: RatingLaneStats = { shown: m.shown, rated: m.rated, coverage, scores: m.scores, drewOn: m.drewOn, lineEnough: m.lineEnough };
         return [l, stats];
       }),
     ) as Record<RatingLane, RatingLaneStats>;
@@ -707,13 +730,17 @@ export function renderRatings(report: RatingReport): string[] {
     return lines;
   }
   const pct = (v: number | null): string => (v === null ? "     -" : `${(v * 100).toFixed(1).padStart(5)}%`);
+  const enough = (l: RatingLaneStats): string => {
+    const e = lineEnoughOf(l);
+    return `${e.yes}/${e.no}/${e.unknown}`;
+  };
   const line = (date: string, lane: string, l: RatingLaneStats): string =>
-    `${date.padEnd(11)} ${lane.padEnd(9)} ${String(l.shown).padStart(5)}  ${String(l.rated).padStart(5)}  ${pct(l.coverage)}  ${l.scores.map((n) => String(n).padStart(4)).join("")}  ${String(l.drewOn.rated).padStart(6)}`;
+    `${date.padEnd(11)} ${lane.padEnd(9)} ${String(l.shown).padStart(5)}  ${String(l.rated).padStart(5)}  ${pct(l.coverage)}  ${l.scores.map((n) => String(n).padStart(4)).join("")}  ${String(l.drewOn.rated).padStart(6)}  ${enough(l).padStart(11)}`;
   lines.push(
     `rows: ${report.rows} recall.rated${report.unparseable > 0 ? `, ${report.unparseable} unparseable` : ""}${report.before > 0 ? `; ${report.before} session(s) from before ratings began left out` : ""}`,
   );
   lines.push("");
-  lines.push("date        lane      shown  rated  covered    0   1   2   3  drewOn");
+  lines.push("date        lane      shown  rated  covered    0   1   2   3  drewOn  line y/n/?");
   for (const d of report.days) {
     for (const lane of RATING_LANES) {
       const l = d.lanes[lane];
@@ -739,6 +766,16 @@ export function renderRatings(report: RatingReport): string[] {
       ? "used vs rated: - (no rated showing a credit row judged)"
       : `used vs rated, over ${u.of} judged showings: used scored [${u.used.join(", ")}], ignored scored [${u.ignored.join(", ")}]; agree ${u.agree} (${((u.agree / u.of) * 100).toFixed(1)}%: used and 2–3, or ignored and 0–1)`,
   );
+  // FR2 part A (2026-12-15): "the line alone was enough", by lane and score; unknown before it.
+  for (const lane of RATING_LANES) {
+    const l = report.totals[lane];
+    const e = lineEnoughOf(l);
+    if (e.yes + e.no === 0) continue;
+    const le = (l as { lineEnough?: { yes?: readonly number[]; no?: readonly number[] } }).lineEnough;
+    lines.push(
+      `line alone enough, ${lane}: yes ${e.yes} (by score 0/1/2/3 ${(le?.yes ?? []).join("/")}), no ${e.no} (${(le?.no ?? []).join("/")}), unknown ${e.unknown}`,
+    );
+  }
   const b = report.boundaries;
   lines.push(
     `at the asks: ${b.rated} of ${b.shown} ambient showings since each session's last rating were rated${b.shown === 0 ? "" : ` (${((b.rated / b.shown) * 100).toFixed(1)}%)`}`,
@@ -822,9 +859,11 @@ export function mergeProbe(reports: readonly ProbeReport[]): ProbeReport {
 
 /** Several ratings reports as one: every count summed, coverage recomputed. */
 export function mergeRatings(reports: readonly RatingReport[]): RatingReport {
-  type Mut = { shown: number; rated: number; scores: Scores; drewOn: { rated: number; high: number } };
+  type Mut = { shown: number; rated: number; scores: Scores; drewOn: { rated: number; high: number }; lineEnough: { yes: Scores; no: Scores } };
   const zeroLanes = (): Record<RatingLane, Mut> =>
-    Object.fromEntries(RATING_LANES.map((l) => [l, { shown: 0, rated: 0, scores: [0, 0, 0, 0], drewOn: { rated: 0, high: 0 } }])) as Record<RatingLane, Mut>;
+    Object.fromEntries(
+      RATING_LANES.map((l) => [l, { shown: 0, rated: 0, scores: [0, 0, 0, 0], drewOn: { rated: 0, high: 0 }, lineEnough: { yes: [0, 0, 0, 0], no: [0, 0, 0, 0] } }]),
+    ) as Record<RatingLane, Mut>;
   const add = (into: Record<RatingLane, Mut>, from: Readonly<Record<string, RatingLaneStats>> | undefined): void => {
     for (const l of RATING_LANES) {
       const f = from?.[l];
@@ -835,6 +874,16 @@ export function mergeRatings(reports: readonly RatingReport[]): RatingReport {
       for (let i = 0; i < 4; i++) m.scores[i] = (m.scores[i] ?? 0) + (f.scores[i] ?? 0);
       m.drewOn.rated += f.drewOn.rated;
       m.drewOn.high += f.drewOn.high;
+      // A day rolled before FR2 part A has no `lineEnough`: it adds nothing, and its ratings read unknown.
+      const le = (f as { lineEnough?: { yes?: unknown; no?: unknown } }).lineEnough;
+      for (const k of ["yes", "no"] as const) {
+        const from = le?.[k];
+        if (!Array.isArray(from)) continue;
+        for (let i = 0; i < 4; i++) {
+          const v: unknown = from[i];
+          if (typeof v === "number" && Number.isFinite(v)) m.lineEnough[k][i] = (m.lineEnough[k][i] ?? 0) + v;
+        }
+      }
     }
   };
   const freeze = (lanes: Record<RatingLane, Mut>): Record<RatingLane, RatingLaneStats> =>
@@ -842,7 +891,7 @@ export function mergeRatings(reports: readonly RatingReport[]): RatingReport {
       RATING_LANES.map((l) => {
         const m = lanes[l];
         const coverage = l === "loud" || m.shown === 0 ? null : m.rated / m.shown;
-        const stats: RatingLaneStats = { shown: m.shown, rated: m.rated, coverage, scores: m.scores, drewOn: m.drewOn };
+        const stats: RatingLaneStats = { shown: m.shown, rated: m.rated, coverage, scores: m.scores, drewOn: m.drewOn, lineEnough: m.lineEnough };
         return [l, stats];
       }),
     ) as Record<RatingLane, RatingLaneStats>;

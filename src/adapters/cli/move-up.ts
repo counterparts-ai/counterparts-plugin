@@ -43,6 +43,7 @@ import { createGzip } from "node:zlib";
 
 import { DATABASE_FILE, assertSafeDataDir, forbiddenRoots, isWithin, paths } from "../../core/store/index.js";
 import type { Store } from "../../core/store/index.js";
+import { homeCount } from "../dashboard/web/views/today.js";
 import { openDb } from "../../core/store/db.js";
 import { EXPORT_SCRATCH_PREFIX, sweepStaleExportScratch } from "./export.js";
 import { vacuumInto } from "./snapshot.js";
@@ -86,7 +87,7 @@ export interface MoveUpReport {
   /** The file's size, gzipped: what the upload carries. */
   readonly gzBytes: number;
   readonly quotaBytes: number;
-  /** Live memories (not archived), and all rows: what the account page will say it took. */
+  /** Live memories as the home counts them (`homeCount`): what the account page will say it took. */
   readonly memories: number;
   /** Per-session recall rows left out (always). */
   readonly sessionRows: number;
@@ -161,7 +162,9 @@ export async function moveUpExport(store: Store, opts: MoveUpOptions): Promise<M
     const db = openDb(copy);
     try {
       const tables = new Set(db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").map((r) => r.name));
-      memories = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM memories WHERE type = 'memory' AND archived = 0")?.n ?? 0;
+      // The home's count (MV1, `today.ts#homeCount`), read off the store the copy was made from: the number the
+      // account page says moved in and the hosted home says next. Starter notes apart, cards in, the journal out.
+      memories = homeCount(store);
       if (tables.has("gate_session")) {
         sessionRows = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM gate_session")?.n ?? 0;
         db.run("DELETE FROM gate_session");

@@ -151,7 +151,8 @@ export function firmnessThen(store: DashboardSource["store"], id: string, dayThe
     const felt = store.feelingsFor(id).filter((f) => f.created_at <= thenMs).map((f) => f.strength);
     const physics = store.physicsOf(id);
     return clamp01(strength(
-      { ...physics, promotedIdentity: false, returns, feelingPeak: felt.length === 0 ? null : Math.max(...felt) },
+      // The strongest felt by then beside the score, as before MW1: not today's latest recording.
+      { ...physics, promotedIdentity: false, returns, feelingPeak: felt.length === 0 ? null : Math.max(...felt), feelingLater: false },
       dayThen,
     ));
   } catch {

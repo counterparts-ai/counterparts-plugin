@@ -240,6 +240,22 @@ export function toldSet(surface: ToldSurface): readonly ToldMemory[] {
   ];
 }
 
+/*
+ * A NEW HOSTED ACCOUNT GETS THE FACTUAL ONES ONLY (DIR3b, 2026-12-15, the
+ * directory policy pass's O10): how the memory works and how to see, change,
+ * delete or take it, not guidance on how to behave. These four are left out of
+ * that plant (`plantTold`'s `factualOnly`, from `hosted/src/tenants.ts` alone).
+ * They stay in `toldSet("hosted")`, which is the words, not the plant: an
+ * account that exists keeps its eleven (no migration, no removal), a surface
+ * switch still pairs the sets row by row, and a local install plants all eleven.
+ */
+export const GUIDANCE_TITLES: ReadonlySet<string> = new Set([
+  `${TOLD_TITLE_PREFIX}tips to offer once`,
+  `${TOLD_TITLE_PREFIX}show memory, don't announce it`,
+  `${TOLD_TITLE_PREFIX}notice, offer once, remember a no`,
+  `${TOLD_TITLE_PREFIX}I may have a life of my own`,
+]);
+
 /** The kind every starter memory is filed as: plain knowledge, never `self` (the self is lived). */
 const TOLD_KIND: Kind = "fact";
 
@@ -247,11 +263,12 @@ const TOLD_KIND: Kind = "fact";
  * PLANT THE SET in a store its caller has just created. Writes the memories in
  * ONE transaction (`Store#putMany`, atomic: a crash leaves all of them or
  * none), with source `told`, weak, then the set's version into the store's
- * meta. A store that already records a set, or already holds a told row, gets
+ * meta. `factualOnly` leaves out `GUIDANCE_TITLES` (a new hosted account,
+ * DIR3b). A store that already records a set, or already holds a told row, gets
  * no rows: never planted twice (one holding the rows but not the meta, a crash
  * between the two writes, has the meta written). Returns the ids written.
  */
-export function plantTold(store: Store, surface: ToldSurface): string[] {
+export function plantTold(store: Store, surface: ToldSurface, opts: { readonly factualOnly?: boolean } = {}): string[] {
   if (store.getMeta(TOLD_SET_KEY) !== undefined) return [];
   const meta: [string, string][] = [
     [TOLD_SET_KEY, TOLD_SET_VERSION],
@@ -267,16 +284,18 @@ export function plantTold(store: Store, surface: ToldSurface): string[] {
   }
   const day = store.livedDay();
   const ids = store.putMany(
-    toldSet(surface).map((m) => ({
-      type: "memory" as const,
-      kind: TOLD_KIND,
-      title: m.title,
-      body: m.body,
-      salience: { novelty: null, relevance: TOLD_CLAIM, emotional: 0, predictive: TOLD_CLAIM, claimed: TOLD_CLAIM },
-      physics: { birthDay: day, lastUsedDay: day },
-      source: TOLD_SOURCE,
-      meta: { told: TOLD_SET_VERSION },
-    })),
+    toldSet(surface)
+      .filter((m) => opts.factualOnly !== true || !GUIDANCE_TITLES.has(m.title))
+      .map((m) => ({
+        type: "memory" as const,
+        kind: TOLD_KIND,
+        title: m.title,
+        body: m.body,
+        salience: { novelty: null, relevance: TOLD_CLAIM, emotional: 0, predictive: TOLD_CLAIM, claimed: TOLD_CLAIM },
+        physics: { birthDay: day, lastUsedDay: day },
+        source: TOLD_SOURCE,
+        meta: { told: TOLD_SET_VERSION },
+      })),
   );
   store.setMetaMany(meta);
   return ids;

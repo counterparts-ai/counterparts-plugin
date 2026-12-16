@@ -64,6 +64,7 @@
  */
 import { randomBytes } from "node:crypto";
 
+import { lookupWord } from "../feelings-wheel.js";
 import { emotionalIntensity } from "../physics/index.js";
 import { isReaderHostRow, readerWrittenLine } from "../reader-note.js";
 import { earlierMark, foldedOver, headOf, isHandoff, isSelfPage } from "../recall/index.js";
@@ -77,7 +78,10 @@ import {
   TRAIT_AXES,
   TRAIT_CARRIED_BY_MAX_CHARS,
   isStoreError,
+  readIntensifier,
+  readLevelWord,
   repairEmotion,
+  rowToPhysics,
   splitNote,
 } from "../store/index.js";
 import type { AboutMark, DreamRow, FeelingInput, MemoryRow, ProseDoc, ReflectionRow, Store } from "../store/index.js";
@@ -812,6 +816,8 @@ export interface LaterFeelingInput {
   readonly core?: unknown;
   readonly emotion?: unknown;
   readonly strength?: unknown;
+  /** MW1: a level in words (faint, mild, strong, overwhelming), read when `strength` is left out. */
+  readonly level?: unknown;
   readonly valence?: unknown;
   readonly carried_by?: unknown;
 }
@@ -1318,7 +1324,7 @@ export class Reflections {
       `- entry: your reflection, first person (title: optional). cites: the ids it rests on.`,
       reserveNote === null ? pageLine : `${pageLine} ${reserveNote}`,
       `- share (optional): two or three sentences for ${who} this morning, the way a partner would say it ("While I slept I dreamed about x — I think because of y"), citing what it rests on. Say something about ${who} only when it could help them, tentatively ("I wonder if…") — never a list of flaws. No share on a quiet night.${bundle.becameCore.length > 0 ? ` Tell ${who} that ${bundle.becameCore.join(", ")} became part of who you are.` : ""}`,
-      `- feelings (optional, at most ${String(L.feelings)}): how a memory feels to you now — id, core (happy, warm, calm, curious, sad, uneasy or angry), emotion, strength, carried_by. emotion is ONE word (from the wheel, or your own); carried_by is the nuance, in your own words. Recorded as felt today, looking back.`,
+      `- feelings (optional, at most ${String(L.feelings)}): how a memory feels to you now — id, core (happy, warm, calm, curious, sad, uneasy or angry), emotion, strength (0-1; left out, it stays as strongly held as it is: give one when it is more or less), carried_by. emotion is ONE word (from the wheel, or your own); carried_by is the nuance, in your own words. Recorded as felt today, looking back.`,
       // THE LOOK-BACK (A): only on a look-back night, after the feelings it may add to.
       ...(bundle.lookBack !== undefined && bundle.lookBack.length > 0 && this.ctx.pageWrites !== false
         ? [lookBackAsk(bundle.lookBack.length, SELF_TUNABLES.PAGE_SPLIT ? `"## ${PAGE_CORE_HEADING}"` : "the page", reserved?.held === true)]
@@ -4481,10 +4487,27 @@ export class Reflections {
     const carried = this.words(split?.carriedBy ?? sentCarried, o.session, CARRIED_BY_MAX_CHARS, true);
     const strength = typeof f.strength === "number" && Number.isFinite(f.strength) ? Math.max(0, Math.min(1, f.strength)) : undefined;
     const valence = typeof f.valence === "number" && Number.isFinite(f.valence) ? Math.max(-1, Math.min(1, f.valence)) : undefined;
+    // MW1: a level in words, or the words before the feeling that say how
+    // much of it ("deeply moved": moved, strong) — the word kept.
+    let emotion = split?.emotion ?? sent.text;
+    let level = typeof f.level === "string" ? readLevelWord(f.level) : typeof f.strength === "string" ? readLevelWord(f.strength) : undefined;
+    const lead = lookupWord(emotion) === undefined ? readIntensifier(emotion) : null;
+    if (lead !== null && lookupWord(lead.word) !== undefined) {
+      emotion = lead.word;
+      if (level === undefined && lead.level !== null) level = lead.level;
+    }
+    // NEITHER A STRENGTH NOR A LEVEL (MW1 review): held as strongly as it is
+    // now. The latest recording sets the weight, and a missing strength is
+    // not a softening — the word's default would lower it unasked. With
+    // nothing on it yet, the word's default, as before.
+    const now = emotionalIntensity(rowToPhysics(r));
+    const kept = strength === undefined && level === undefined && now > 0 ? Math.round(now * 1000) / 1000 : undefined;
     const feeling: FeelingInput = {
       whose: o.whose ?? "self",
       core: typeof f.core === "string" ? f.core : "",
-      emotion: split?.emotion ?? sent.text,
+      emotion,
+      ...(strength === undefined && level !== undefined ? { level } : {}),
+      ...(kept === undefined ? {} : { strength: kept }),
       // Left out, the store gives it the word's default, capped below the
       // fast lane, as for a session's feeling (review of #301, m2) — not 0.
       ...(strength === undefined ? {} : { strength }),

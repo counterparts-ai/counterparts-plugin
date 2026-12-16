@@ -264,6 +264,8 @@ export interface RecallRow {
 
 export interface PruneReport {
   pruned: number;
+  /** Rows past the cutoff that were kept on purpose: the self page's versions (2026-12-15). */
+  kept?: number;
   cutoffDay: number;
   retentionDays: number;
 }

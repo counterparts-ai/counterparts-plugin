@@ -197,6 +197,8 @@ export interface SleepStore {
     readonly other_word: string | null;
     readonly strength: number;
     readonly source: string | null;
+    /** When it was recorded (MW1: the latest recording is what "strongly felt" reads). Absent: one moment. */
+    readonly created_at?: number;
   }[];
 }
 

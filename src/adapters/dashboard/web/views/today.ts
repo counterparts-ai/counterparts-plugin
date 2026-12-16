@@ -33,6 +33,7 @@ import type { Revealed } from "../reveal.js";
 import type { MemoryRow } from "../../../../core/store/index.js";
 import { isChapterMemory } from "./memory-words.js";
 import { isTold } from "../../../../core/told.js";
+import { localDate } from "../../../../core/time.js";
 import { fencedFolder, fencedMemory, folderWords } from "./fence.js";
 
 /** At most this many lines, the "and N more" line included. */
@@ -77,6 +78,46 @@ interface Dated {
  */
 export function isWritten(row: MemoryRow | undefined, id: string, denied: ReadonlySet<string>): row is MemoryRow {
   return row !== undefined && !denied.has(id) && row.type === "memory" && !isJournal(row) && !isChapterMemory(row) && !isTold(row);
+}
+
+/**
+ * NEW TODAY IS WRITTEN TODAY, ON THE CALENDAR (MV1, 2026-12-14): a written memory (`isWritten`) whose own write
+ * instant (`created_at`) falls on the store's today, in its zone. It was "born on the current lived day", but the
+ * lived day (`Store#livedDay`) moves only when a boundary advances the clock, so on a day nothing has run yet it is
+ * still the last day of use, maybe weeks back: a memory moved in from a computer (UP1) said "5 new today" for the
+ * five it wrote on its last day there. A moved-in row keeps its own instant, so it is never today's; a memory
+ * written today before the clock moved, or in a session that crossed midnight, is.
+ */
+export function writtenToday(store: Pick<DashboardSource["store"], "today" | "zone">, row: MemoryRow, today: string = store.today()): boolean {
+  return typeof row.created_at === "number" && localDate(row.created_at, store.zone()) === today;
+}
+
+/** How many of these written memories were written today (`writtenToday`), whatever lived day they were born on. */
+export function newTodayIn(store: Pick<DashboardSource["store"], "today" | "zone">, written: WrittenByDay): number {
+  const today = store.today();
+  let n = 0;
+  for (const list of written.values()) for (const m of list) if (writtenToday(store, m.row, today)) n += 1;
+  return n;
+}
+
+/**
+ * THE HOME'S COUNT, ROW BY ROW (MV1): what `overview.ts#homeView` counts as a memory ("Claude remembers N things"),
+ * by census's rules: a memory on a hold is left out, the journal is not a memory, and a starter note is counted
+ * apart (S1). People, project and topic cards are counted, as the Memories page's count is. One rule for the home
+ * and for the move-in's "N memories moved in" (`hosted/src/move-in.ts`), so the two numbers are the same.
+ */
+export function homeTally(row: MemoryRow | undefined, id: string, told: ReadonlySet<string>, denied: ReadonlySet<string>): "counted" | "starter" | null {
+  if (denied.has(id) || row === undefined || isJournal(row)) return null;
+  return told.has(id) ? "starter" : "counted";
+}
+
+/** How many memories the home counts (`homeTally`), over a store's live rows. */
+export function homeCount(store: Pick<DashboardSource["store"], "list" | "row" | "toldIds" | "deniedIds">): number {
+  const told = new Set(store.toldIds());
+  const denied = new Set(store.deniedIds());
+  let n = 0;
+  for (const id of store.list({ archived: false })) if (homeTally(store.row(id), id, told, denied) === "counted") n += 1;
+  return n;
 }
 
 /** Memories written by lived day, from a day on (`isWritten`). */
@@ -296,6 +337,6 @@ export function todayView(src: DashboardSource): TodayView {
     label: day === today ? "Today" : day === today - 1 ? "Yesterday" : `Day ${day}`,
     fallback: day !== today,
     lines,
-    newToday: (written.get(today) ?? []).length,
+    newToday: newTodayIn(store, written),
   };
 }

@@ -26,6 +26,7 @@ import type { ToolResult } from "./server-options.js";
 import { DREAMING_OFF_REFUSAL, dreamHow, dreamLaunchHowFor, PAGE_REFUSAL_DETAIL, pageLaneAnswer, pageRoomAnswer, reflectLaunchHowFor, settingSaidFor } from "./server-words.js";
 import type { McpServer } from "./server.js";
 import { isTold } from "../../core/told.js";
+import { CLAUDE_AI_HOST } from "../hosts.js";
 
 /** A dream call filed under a session that doesn't own the dream (with two chats open, an unnamed call files under the newest one; review of #740). */
 const NOT_THIS_SESSION = "That dream belongs to another session: pass `session` (the session that began it, this conversation's) and send it again.";
@@ -105,11 +106,12 @@ export function dreamTool(server: McpServer, args: Record<string, unknown>): Too
         if (dreams.setting() === "off") return refused("dreaming-off", DREAMING_OFF_REFUSAL);
         dreams.launched({ at, session });
         server["emit"]("mcp.dream", undefined, { phase: "launch", session });
-        return server["result"](
+        return server["resultOnce"](
           {
             phase,
             session,
-            prompt: dreams.launchPrompt({ session }),
+            // claude.ai's opening line is said as a fact (DIR3b, O11); every other host's is as it was.
+            prompt: dreams.launchPrompt({ session, ...(wordsHost === CLAUDE_AI_HOST ? { plain: true } : {}) }),
             // The relay is the hand-back line AS IT IS: it carries the dream's
             // mark, which keeps the dream out of what the sweep reads. A
             // retelling in the session's own words would carry none, and the
@@ -117,7 +119,7 @@ export function dreamTool(server: McpServer, args: Record<string, unknown>): Too
             // happened (adversarial review of #251).
             how: dreamLaunchHowFor(wordsHost),
           },
-          false,
+          "prompt",
         );
       case "undo": {
         // "UNDO THAT DREAM", SAID (2026-10-12, onboarding round 1, F): a
@@ -436,7 +438,7 @@ export function reflectTool(server: McpServer, sent: Record<string, unknown>): T
     switch (phase) {
       case "launch":
         server["emit"]("mcp.reflect", undefined, { phase: "launch", session });
-        return server["result"](
+        return server["resultOnce"](
           {
             phase,
             session,
@@ -445,7 +447,7 @@ export function reflectTool(server: McpServer, sent: Record<string, unknown>): T
             prompt: reflections.launchPrompt({ session, dream: typeof args["dream"] === "string" ? args["dream"] : null }),
             how: reflectLaunchHowFor(server["placeHost"]),
           },
-          false,
+          "prompt",
         );
       case "begin": {
         const model = readSession(server["registryDir"], session)?.model;

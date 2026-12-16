@@ -40,6 +40,10 @@
  * use, never support; no glimpse; never co-used). An id in more than one is
  * filed under the first of: ambient lane, `beliefs`, `asked`, `opened`.
  *
+ * FR2 PART A (2026-12-15, instrumentation): a rating may say `lineEnough` —
+ * the footnote's line alone was enough, unopened. Kept when it reads yes or
+ * no, else left out (unknown); it never refuses the score and moves nothing.
+ *
  * This file is pure: the lanes, the validation, the row and the plan of what
  * a call credits and links. The reads and the writes are `Counterpart#rateShown`'s.
  */
@@ -88,6 +92,25 @@ export interface StoredRating {
   /** Also named in `drewOn` at this boundary (this call's field, or credited
    *  as drawn on at this boundary by `chapter`). */
   readonly drewOn: boolean;
+  /**
+   * FR2 part A (2026-12-15): the rater's yes/no that the footnote's LINE alone
+   * was enough, without opening it. Optional; present only when sent and read
+   * (`readLineEnough`), so a row written before it, or a rating sent without
+   * it, reads unknown. Instrumentation only: nothing acts on it.
+   */
+  readonly lineEnough?: boolean;
+}
+
+/**
+ * Read a rating's `lineEnough` (FR2 part A). Loose, as the rest of the field:
+ * a boolean, or "yes"/"no"/"true"/"false" in any case; anything else is
+ * unknown (undefined), and never refuses the score beside it.
+ */
+export function readLineEnough(v: unknown): boolean | undefined {
+  if (typeof v === "boolean") return v;
+  if (typeof v !== "string") return undefined;
+  const t = v.trim().toLowerCase();
+  return t === "yes" || t === "true" ? true : t === "no" || t === "false" ? false : undefined;
 }
 
 /** Why a rating was not kept. Closed set. */
@@ -225,7 +248,8 @@ export function readRatings(
       refused.push({ id, index, reason: "capped" });
       return;
     }
-    kept.set(id, { id, score: score as RatingScore, lane: at.lane, drewOn: drewOn.has(id) });
+    const enough = readLineEnough(o["lineEnough"]);
+    kept.set(id, { id, score: score as RatingScore, lane: at.lane, drewOn: drewOn.has(id), ...(enough === undefined ? {} : { lineEnough: enough }) });
   });
   return { rated: [...kept.values()], refused, replaced: [...replaced] };
 }

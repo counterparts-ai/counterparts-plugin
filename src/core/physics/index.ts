@@ -1175,13 +1175,20 @@ export function beliefResistance(m: Partial<Pick<MemoryPhysics, "support" | "sup
  * they are (owner decision 2026-09-25/26: "how long a memory lasts follows the
  * strongest feeling on it, his or mine"). A MAX, like `base`, so a lone strong
  * feeling is never averaged down by quieter ones. 0 when there is neither.
+ *
+ * THE LATEST RECORDING WINS (MW1, 2026-12-15; Mike 10-11: an apology or new
+ * information should lower an old memory's weight): when a feeling was
+ * recorded LATER on the memory (`feelingLater` — a feeling-now, a dream's, a
+ * reflection's), that recording alone is the intensity; the numeric
+ * `emotional`, which nothing can lower, no longer holds it up. Without one,
+ * the max as before. The fast lane's lived variant keeps its own rule
+ * (`coreFeeling`).
  */
-export function emotionalIntensity(m: { salience: Salience; feelingPeak?: number | null | undefined }): number {
+export function emotionalIntensity(m: { salience: Salience; feelingPeak?: number | null | undefined; feelingLater?: boolean | undefined }): number {
   const peak = m.feelingPeak;
-  return Math.max(
-    clamp01(m.salience.emotional),
-    typeof peak === "number" && Number.isFinite(peak) ? clamp01(peak) : 0,
-  );
+  const felt = typeof peak === "number" && Number.isFinite(peak) ? clamp01(peak) : null;
+  if (m.feelingLater === true && felt !== null) return felt;
+  return Math.max(clamp01(m.salience.emotional), felt ?? 0);
 }
 
 /**
@@ -1192,7 +1199,7 @@ export function emotionalIntensity(m: { salience: Salience; feelingPeak?: number
  * The repetition arm gets no lift at all, so "repetition is capped below
  * identity" (§3) is untouched.
  */
-export function salArm(m: Pick<MemoryPhysics, "salience" | "feelingPeak"> & Partial<Pick<MemoryPhysics, "eraClaim" | "eraExempt">>): number {
+export function salArm(m: Pick<MemoryPhysics, "salience" | "feelingPeak"> & Partial<Pick<MemoryPhysics, "feelingLater">> & Partial<Pick<MemoryPhysics, "eraClaim" | "eraExempt">>): number {
   const own = curveSal(m);
   const lifted = clamp01(own + TUNABLES.EMO_LIFT * emotionalIntensity(m));
   // Feeling sets stability, not the band (2026-10-10, `FELT_HEIGHT_CAP`): below
@@ -1224,7 +1231,7 @@ export function feelingSofteningDays(valence?: number): number {
  * (`sal`, the claimed floor included) plus half its emotional intensity,
  * clamped to [0, 1]. Height is `base` (with `EMO_LIFT`); this is the slope.
  */
-export function steepnessInput(m: Pick<MemoryPhysics, "salience" | "feelingPeak"> & Partial<Pick<MemoryPhysics, "eraClaim" | "eraExempt">>): number {
+export function steepnessInput(m: Pick<MemoryPhysics, "salience" | "feelingPeak"> & Partial<Pick<MemoryPhysics, "feelingLater">> & Partial<Pick<MemoryPhysics, "eraClaim" | "eraExempt">>): number {
   return clamp01(curveSal(m) + TUNABLES.EMO_Q * emotionalIntensity(m));
 }
 
@@ -1729,8 +1736,9 @@ export interface CoreContext {
  * (`feelingPeakLived`). The fast lane's intensity, and since 2026-10-24 (E2)
  * what multiplies each core filing (`SUPPORT_FEELING`).
  */
-export function coreFeeling(m: Pick<MemoryPhysics, "salience" | "feelingPeak" | "feelingPeakLived">, acceptsReflected: boolean): number {
-  return acceptsReflected || m.feelingPeakLived === undefined ? emotionalIntensity(m) : emotionalIntensity({ ...m, feelingPeak: m.feelingPeakLived });
+export function coreFeeling(m: Pick<MemoryPhysics, "salience" | "feelingPeak" | "feelingPeakLived" | "feelingLater">, acceptsReflected: boolean): number {
+  // The lived variant keeps its rule (MW1): the strongest felt at the time, beside the numeric score.
+  return acceptsReflected || m.feelingPeakLived === undefined ? emotionalIntensity(m) : emotionalIntensity({ ...m, feelingPeak: m.feelingPeakLived, feelingLater: false });
 }
 
 /**

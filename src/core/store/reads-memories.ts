@@ -82,7 +82,8 @@ export function row(store: Store, id: string): (MemoryRow & FeelingPeak) | undef
   // moments, reads its strongest, not its newest original's (review of
   // #420). The first is never rewritten; recall by feeling still reads every
   // one. The fast lane's `feeling_peak_lived` stays the strongest felt at
-  // the time.
+  // the time. MW1 (2026-12-15): `feeling_later` says a later recording
+  // exists, so physics reads `feeling_peak` alone, not beside `emotional`.
   return store["ops"].get<MemoryRow & FeelingPeak>(
     `SELECT m.*,
               (SELECT value FROM meta WHERE key = 'lastActiveDate') AS today_date,
@@ -92,6 +93,7 @@ export function row(store: Store, id: string): (MemoryRow & FeelingPeak) | undef
                   WHERE f.memory_id = m.id AND f.source IN (${RECORDED_LATER_SQL})
                     AND f.created_at = (SELECT MAX(g.created_at) FROM feelings g WHERE g.memory_id = m.id AND g.source IN (${RECORDED_LATER_SQL}))),
                 (SELECT MAX(f.strength) FROM feelings f WHERE f.memory_id = m.id)) AS feeling_peak,
+              EXISTS (SELECT 1 FROM feelings g WHERE g.memory_id = m.id AND g.source IN (${RECORDED_LATER_SQL})) AS feeling_later,
               (SELECT MAX(f.strength) FROM feelings f
                 WHERE f.memory_id = m.id AND (f.source IS NULL OR f.source NOT IN (${LATER_SQL}))) AS feeling_peak_lived,
               ${

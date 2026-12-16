@@ -41,11 +41,15 @@ import { liveHandoffRows } from "../handoff/index.js";
 import type { Store } from "../store/index.js";
 import { claimKey, cutSentences, pageClaims } from "./page.js";
 import type { SelfPage } from "./page.js";
+import { isChapterRow, normTitle } from "./deleted-titles.js";
 import { contentWords } from "./set-down.js";
 import { summaryOf } from "./summaries.js";
 
 /** The archive reason of a chapter summary that had nothing left once a deleted memory's sentences were cut. */
 export const MENTION_CUT_REASON = "deleted-mention";
+
+/** The `revise` reason of a cut: the version it keeps holds the words it took (an "earlier" reader skips it). */
+export const MENTION_CUT_REVISE_REASON = "cut: what a deleted memory said";
 
 /** What a summary or handoff cut to nothing says, before it is archived or retired: none of the old words. */
 export const MENTION_CUT_BODY = "(Cut: it told only of a memory since deleted.)";
@@ -95,6 +99,8 @@ export interface MentionItem {
   readonly summaries: Readonly<Record<string, readonly string[]>>;
   /** Handoff row id → keys of its sentences. */
   readonly handoffs: Readonly<Record<string, readonly string[]>>;
+  /** Journal (episode) row id → keys of its chapters' sentences (DEL2). */
+  readonly chapters: Readonly<Record<string, readonly string[]>>;
   /** Keys of day's-end summary sentences (hidden for good: `DAY_KEYS_KEY`). */
   readonly days: readonly string[];
   /** When something was cut for it ("remove it now", or the night). */
@@ -108,16 +114,18 @@ export interface Mentions {
   readonly page: readonly string[];
   readonly summaries: readonly { readonly id: string; readonly episodeId: string; readonly chapter: number; readonly date: string; readonly keys: readonly string[] }[];
   readonly handoffs: readonly { readonly id: string; readonly scope: string; readonly keys: readonly string[] }[];
+  /** Journal chapters (DEL2): the episode, the date it was last written, the keys. */
+  readonly chapters: readonly { readonly id: string; readonly date: string; readonly keys: readonly string[] }[];
   /** Day's-end summaries, by the date each tells. */
   readonly days: readonly { readonly about: string; readonly keys: readonly string[] }[];
   /** True when the words were there to look by and the store is too young to (`MIN_WORD_STORE`): only citations were looked for. */
   readonly citationsOnly?: boolean;
 }
 
-export const NO_MENTIONS: Mentions = { page: [], summaries: [], handoffs: [], days: [] };
+export const NO_MENTIONS: Mentions = { page: [], summaries: [], handoffs: [], chapters: [], days: [] };
 
 export function mentionCount(m: Mentions): number {
-  return m.page.length + m.summaries.length + m.handoffs.length + m.days.length;
+  return m.page.length + m.summaries.length + m.handoffs.length + m.chapters.length + m.days.length;
 }
 
 // ── the matcher ─────────────────────────────────────────────────────────────
@@ -189,13 +197,36 @@ function distinctive(store: Store, text: string, page: string | null): Set<strin
  */
 export function mentionMatcher(store: Store, id: string, doc: MemoryWords | null, page: string | null = null): (sentence: string) => boolean {
   const keys = doc === null ? new Set<string>() : distinctive(store, `${doc.title ?? ""}\n${doc.body}`, page);
+  // A chapter's or summary's title is its episode's: quoting it is no mention of this row (review of #1003).
+  const title = isChapterRow(store.row(id)) ? null : quotableTitle(doc);
   return (sentence) => {
     if (sentence.includes(id)) return true;
+    if (title !== null && quotesTitle(sentence, title)) return true;
     if (keys.size === 0) return false;
     let key = 0;
     for (const w of contentWords(sentence)) if (keys.has(w)) key += 1;
     return key >= MENTIONS_TUNABLES.KEY_SHARED;
   };
+}
+
+/**
+ * ITS TITLE, QUOTED (DEL2, 2026-12-15): a sentence that holds the memory's
+ * title as a phrase mentions it, in a store of any size — the one way below
+ * `MIN_WORD_STORE` (every new claude.ai store) to find a mention that does
+ * not cite the id. Only a title long enough to be specific
+ * (`TITLE_PHRASE_WORDS`, `TITLE_PHRASE_CHARS`, normalized).
+ */
+export const TITLE_PHRASE_WORDS = 3;
+export const TITLE_PHRASE_CHARS = 15;
+
+function quotableTitle(doc: MemoryWords | null): string | null {
+  const t = normTitle(doc?.title ?? "");
+  if (t.length < TITLE_PHRASE_CHARS || t.split(" ").length < TITLE_PHRASE_WORDS) return null;
+  return t;
+}
+
+function quotesTitle(sentence: string, title: string): boolean {
+  return ` ${normTitle(sentence)} `.includes(` ${title} `);
 }
 
 /** The keys of `body`'s sentences `hit` takes. */
@@ -250,6 +281,18 @@ export function findMentions(store: Store, id: string, doc: MemoryWords | null, 
       const keys = keysIn(body, hit);
       if (keys.length > 0) handoffs.push({ id: h.id, scope: h.scope, keys });
     }
+    // THE JOURNAL'S OWN TEXT (DEL2): a chapter is my account of the session,
+    // prose like a summary, so it is told, left out of the wake, and cut at
+    // night or on "remove it now" — never at once unasked.
+    const chapters: Mentions["chapters"][number][] = [];
+    for (const eid of store.list({ type: "episode", archived: false })) {
+      if (denied.has(eid)) continue;
+      const row = store.row(eid);
+      if (row === undefined || row.superseded_by !== null || row.body.length === 0) continue;
+      const keys = keysIn(row.body, hit);
+      if (keys.length === 0) continue;
+      chapters.push({ id: eid, date: row.learned_on ?? "", keys });
+    }
     const told: Mentions["days"][number][] = [];
     for (const d of days) {
       const keys = keysIn(d.text, hit);
@@ -261,7 +304,7 @@ export function findMentions(store: Store, id: string, doc: MemoryWords | null, 
     } catch {
       young = false;
     }
-    return { page: [...pageKeys], summaries, handoffs, days: told, ...(young ? { citationsOnly: true } : {}) };
+    return { page: [...pageKeys], summaries, handoffs, chapters, days: told, ...(young ? { citationsOnly: true } : {}) };
   } catch {
     return NO_MENTIONS;
   }
@@ -293,7 +336,7 @@ export function readMentionItems(store: Pick<Store, "getMeta">): MentionItem[] {
       if (typeof x !== "object" || x === null) continue;
       const r = x as Record<string, unknown>;
       if (typeof r["id"] !== "string") continue;
-      out.push({ id: r["id"], at: stamp(r["at"]) ?? 0, page: keyList(r["page"]), summaries: keyMap(r["summaries"]), handoffs: keyMap(r["handoffs"]), days: keyList(r["days"]), cutAt: stamp(r["cutAt"]), settledAt: stamp(r["settledAt"]) });
+      out.push({ id: r["id"], at: stamp(r["at"]) ?? 0, page: keyList(r["page"]), summaries: keyMap(r["summaries"]), handoffs: keyMap(r["handoffs"]), chapters: keyMap(r["chapters"]), days: keyList(r["days"]), cutAt: stamp(r["cutAt"]), settledAt: stamp(r["settledAt"]) });
     }
     return out;
   } catch {
@@ -322,12 +365,16 @@ function merged(prev: MentionItem | undefined, id: string, m: Mentions, now: num
   const handoffs: Record<string, string[]> = {};
   for (const [k, v] of Object.entries(prev?.handoffs ?? {})) handoffs[k] = [...v];
   for (const h of m.handoffs) handoffs[h.id] = union(handoffs[h.id] ?? [], h.keys);
+  const chapters: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(prev?.chapters ?? {})) chapters[k] = [...v];
+  for (const c of m.chapters) chapters[c.id] = union(chapters[c.id] ?? [], c.keys);
   return {
     id,
     at: prev?.at ?? now,
     page: union(prev?.page ?? [], m.page),
     summaries,
     handoffs,
+    chapters,
     days: union(prev?.days ?? [], m.days.flatMap((d) => d.keys)),
     cutAt: prev?.cutAt ?? null,
     settledAt: null,
@@ -459,18 +506,22 @@ export interface PendingKeys {
   readonly page: ReadonlySet<string>;
   readonly summaries: ReadonlyMap<string, ReadonlySet<string>>;
   readonly handoffs: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Journal (episode) row id → its chapters' keys (DEL2). */
+  readonly chapters: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export function pendingKeys(store: Pick<Store, "getMeta" | "deniedIds">): PendingKeys {
   const page = new Set<string>();
   const summaries = new Map<string, Set<string>>();
   const handoffs = new Map<string, Set<string>>();
+  const chapters = new Map<string, Set<string>>();
   for (const i of pendingMentions(store)) {
     for (const k of i.page) page.add(k);
     for (const [id, ks] of Object.entries(i.summaries)) summaries.set(id, new Set([...(summaries.get(id) ?? []), ...ks]));
     for (const [id, ks] of Object.entries(i.handoffs)) handoffs.set(id, new Set([...(handoffs.get(id) ?? []), ...ks]));
+    for (const [id, ks] of Object.entries(i.chapters)) chapters.set(id, new Set([...(chapters.get(id) ?? []), ...ks]));
   }
-  return { page, summaries, handoffs };
+  return { page, summaries, handoffs, chapters };
 }
 
 /** True when `body` holds a sentence whose key is in `keys`. */
@@ -480,14 +531,15 @@ export function holdsKey(body: string, keys: ReadonlySet<string>): boolean {
 }
 
 /**
- * A ROW'S WORDS AS A READER IS SHOWN THEM (recall by id): a chapter summary
- * or a handoff less the sentences waiting to be rewritten, as the wake shows
- * them. Any other row as it is. Never throws.
+ * A ROW'S WORDS AS A READER IS SHOWN THEM (recall by id, the wake's chapter
+ * lines): a chapter summary, a handoff or a journal (DEL2) less the sentences
+ * waiting to be rewritten, as the wake shows them. Any other row as it is.
+ * `pending`: the keys, when the caller read them once for many rows. Never throws.
  */
-export function shownBody(store: Pick<Store, "getMeta" | "deniedIds">, rowId: string, body: string): string {
+export function shownBody(store: Pick<Store, "getMeta" | "deniedIds">, rowId: string, body: string, pending?: PendingKeys): string {
   try {
-    const p = pendingKeys(store);
-    const keys = p.summaries.get(rowId) ?? p.handoffs.get(rowId);
+    const p = pending ?? pendingKeys(store);
+    const keys = p.summaries.get(rowId) ?? p.handoffs.get(rowId) ?? p.chapters.get(rowId);
     return keys === undefined ? body : cutSentences(body, (s) => keys.has(claimKey(s))).body;
   } catch {
     return body;
@@ -515,6 +567,7 @@ export function mentionPlaces(m: Mentions, opts: { here?: string } = {}): {
   summaries: { chapter: string; date: string }[];
   handoffs: { folder: string }[];
   handoffsElsewhere: number;
+  chapters: { chapter: string; date: string }[];
   days: string[];
 } {
   const named = m.handoffs.filter((h) => namedHere(h.scope, opts.here));
@@ -523,6 +576,7 @@ export function mentionPlaces(m: Mentions, opts: { here?: string } = {}): {
     summaries: m.summaries.map((s) => ({ chapter: `${s.episodeId}#${String(s.chapter)}`, date: s.date })),
     handoffs: named.map((h) => ({ folder: h.scope.length === 0 ? "" : basename(h.scope) })),
     handoffsElsewhere: m.handoffs.length - named.length,
+    chapters: m.chapters.map((c) => ({ chapter: c.id, date: c.date })),
     days: m.days.map((d) => d.about),
   };
 }
@@ -550,6 +604,11 @@ function placesWords(m: Mentions, here: string | undefined): string {
     const where = [...(folders.length === 0 ? [] : [`in ${folders.slice(0, 3).join(", ")}`]), ...(elsewhere === 0 ? [] : [`${String(elsewhere)} in another folder`])];
     parts.push(`${count(m.handoffs.length, "handoff", "handoffs")}${where.length === 0 ? "" : ` (${where.join("; ")})`}`);
   }
+  if (m.chapters.length > 0) {
+    const shown = m.chapters.slice(0, 3).map((c) => `${c.id}${c.date === "" ? "" : `, ${c.date}`}`);
+    const more = m.chapters.length - shown.length;
+    parts.push(`${m.chapters.length === 1 ? "one journal chapter" : `${String(m.chapters.length)} journal chapters`} (${shown.join("; ")}${more > 0 ? `; +${String(more)} more` : ""})`);
+  }
   if (m.days.length > 0) {
     const dates = m.days.map((d) => d.about).slice(0, 3);
     parts.push(m.days.length === 1 ? `the day's-end summary of ${dates[0] as string}` : `${String(m.days.length)} day's-end summaries (${dates.join(", ")}${m.days.length > 3 ? ", …" : ""})`);
@@ -559,7 +618,7 @@ function placesWords(m: Mentions, here: string | undefined): string {
 }
 
 /** What still holds a cut sentence, said wherever the answer says "cut". */
-export const CUT_VERSIONS_NOTE = "earlier versions of my page, summaries and handoffs keep the old wording until they age out";
+export const CUT_VERSIONS_NOTE = "earlier versions of my page, journal, summaries and handoffs keep the old wording until they age out";
 
 /**
  * THE WHERE-ELSE SENTENCES of a delete's answer, or null when it is mentioned
@@ -570,7 +629,7 @@ export const CUT_VERSIONS_NOTE = "earlier versions of my page, summaries and han
  * Places only (the privacy fence): the deleted words and title are never in it.
  */
 /** What a young store's answer says of how it looked (`citationsOnly`). */
-export const CITATIONS_ONLY_NOTE = "I only looked for places that cite it; text that mentions it in other words isn't found yet.";
+export const CITATIONS_ONLY_NOTE = "I only looked for places that cite it or quote its title; text that mentions it in other words isn't found yet.";
 
 export function mentionWords(m: Mentions, opts: { cut: boolean; ask?: string; here?: string; nightRuns?: boolean; pageWaits?: boolean }): string | null {
   const said = mentionWordsFound(m, opts);
@@ -593,6 +652,6 @@ function mentionWordsFound(m: Mentions, opts: { cut: boolean; ask?: string; here
 export function undoMentionWords(item: MentionItem | null): string | null {
   if (item === null) return null;
   return item.cutAt !== null || item.settledAt !== null
-    ? `What was already cut from my page, summaries or handoffs because of it isn't put back (${CUT_VERSIONS_NOTE}).`
+    ? `What was already cut from my page, journal, summaries or handoffs because of it isn't put back (${CUT_VERSIONS_NOTE}).`
     : "Tonight's rewrite of the text that mentions it is off.";
 }

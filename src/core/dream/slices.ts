@@ -14,6 +14,8 @@ import { clipBytes, fit, lineOf, offeredOf } from "../fit/index.js";
 import type { AliasMap, Fidelity, FitCandidate, FitReport, Placed } from "../fit/index.js";
 import { chapterHosts, readChapterLead } from "../self/episodes.js";
 import { automaticSummaryText, chapterSummaries } from "../self/summaries.js";
+import { pendingKeys, shownBody } from "../self/mentions.js";
+import type { PendingKeys } from "../self/mentions.js";
 import { liveHandoffRows } from "../handoff/index.js";
 import { isDirectoryScope, isWorkMemory, projectFolder } from "../self/work.js";
 import type { WorkFacts } from "../self/work.js";
@@ -397,6 +399,14 @@ export function dayJournal(
   }
   const episodes: EpisodeInView[] = [];
   let entries = 0;
+  // A CHAPTER'S SENTENCES ABOUT A DELETED MEMORY (DEL2) are not handed to the
+  // night: it would write them back before they are cut.
+  let pending: PendingKeys | null = null;
+  try {
+    pending = pendingKeys(store);
+  } catch {
+    pending = null;
+  }
   for (const id of ids) {
     try {
       if (opts.closed?.has(id) === true) continue;
@@ -404,7 +414,7 @@ export function dayJournal(
       if (row === undefined || row.superseded_by !== null || row.body.length === 0) continue;
       const at = row.updated_at ?? row.created_at;
       if (at === null || localDate(at, zone) < opts.about) continue;
-      const all = chapterEntries(row.body);
+      const all = chapterEntries(pending === null || pending.chapters.size === 0 ? row.body : shownBody(store, id, row.body, pending));
       // A READER HOST'S CHAPTER IS NOT MY DAY (option B, 2026-11-10,
       // `self/episodes.ts#CHAPTER_HOSTS_META`): another model's account of its
       // work is never handed to day's end as the counterpart's journal.

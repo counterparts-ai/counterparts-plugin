@@ -81,6 +81,7 @@ import type { FeelingRow, MemoryRow } from "../../core/store/index.js";
 import { calendarOverlaps, daysBetween, isDay, isRecurrence, localDate, occurrenceOnOrAfter, readableRecurrence } from "../../core/time.js";
 import { RECALL_RESULT_CHARS, hasFaded } from "./deliberate.js";
 import { TOLD_SOURCE, isTold } from "../../core/told.js";
+import { pendingKeys, shownBody } from "../../core/self/mentions.js";
 import { readerNoteLine } from "../../core/reader-note.js";
 import { CODEX_HOST, CODEX_HOST_NAME } from "../hosts.js";
 
@@ -1335,6 +1336,8 @@ export function renderMeaning(r: MeaningResult): string {
 function episodeIndex(c: Counterpart, denied: ReadonlySet<string>): EpisodeInfo[] {
   const store = c.store;
   const ids = safe(() => store.list({ type: "episode", archived: false }), [] as string[]).filter((id) => !denied.has(id));
+  // A chapter's sentences about a deleted memory, left out until the night cuts them (DEL2).
+  const pending = safe(() => pendingKeys(store), null);
   const out: EpisodeInfo[] = [];
   for (const id of ids) {
     try {
@@ -1350,7 +1353,7 @@ function episodeIndex(c: Counterpart, denied: ReadonlySet<string>): EpisodeInfo[
         session,
         title: row.title === null || row.title.trim().length === 0 ? null : row.title,
         createdAt: row.created_at ?? 0,
-        chapters: chaptersOf(row.body),
+        chapters: chaptersOf(pending === null ? row.body : shownBody(store, id, row.body, pending)),
       });
     } catch {
       continue;

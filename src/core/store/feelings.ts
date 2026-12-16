@@ -106,6 +106,108 @@ export function defaultStrength(core: string, emotion: string, otherWord?: strin
   return Math.min(feelingNumbers(core, emotion, otherWord).intensity, DEFAULT_STRENGTH_CAP);
 }
 
+/**
+ * A FEELING'S LEVEL (MW1, 2026-12-15): how strongly it was felt, said in a
+ * word where a number is hard to say — `"self: moved (strong) — …"`. Since
+ * 0.3.10 a feeling's strength could be left out, and writers left it out:
+ * the default sits under the core's fast lane by design, so "felt" and "very
+ * felt" stopped separating (MW1 investigation §1). A level is asked for when
+ * the feeling was more or less than ordinary; `ordinary` is the default said
+ * out loud. Read beside the word's default (`levelStrength`).
+ */
+export const FEELING_LEVELS = ["faint", "mild", "ordinary", "strong", "overwhelming"] as const;
+export type FeelingLevel = (typeof FEELING_LEVELS)[number];
+
+/** The write-up asks' clause (MW1): the Stop ask, a chat's write-up ask, a write-up part. */
+export const LEVEL_ASK_CLAUSE = 'a feeling\'s level if more or less than ordinary: "moved (strong)"';
+
+/** Level words a writer reaches for, to the level they name. Whole word only. */
+const LEVEL_WORDS: Readonly<Record<string, FeelingLevel>> = {
+  faint: "faint", slight: "faint", faintly: "faint", slightly: "faint",
+  mild: "mild", light: "mild", low: "mild", gentle: "mild", mildly: "mild", soft: "mild",
+  ordinary: "ordinary", moderate: "ordinary", medium: "ordinary", usual: "ordinary",
+  strong: "strong", intense: "strong", high: "strong", deep: "strong", strongly: "strong", intensely: "strong",
+  overwhelming: "overwhelming", overpowering: "overwhelming", "very strong": "overwhelming", extreme: "overwhelming",
+};
+
+/** A level word (`strong`, `slight`), or undefined when the text names none. */
+export function readLevelWord(text: string): FeelingLevel | undefined {
+  return LEVEL_WORDS[text.trim().toLowerCase().replace(/\s+/gu, " ")];
+}
+
+/**
+ * A level's strength, around the word's default as the store writes it
+ * (`defaultStrength`: the word's intensity, capped at 0.55). Faint and mild
+ * sit below it; strong at least `LEVEL_STRONG_MIN` (0.7 — past the core's
+ * fast lane, 0.6, and recall's affect flag, 0.7, for every word),
+ * overwhelming at least 0.9. `moved` (0.5): faint 0.2, mild 0.35, strong
+ * 0.7, overwhelming 0.9. CAL.
+ */
+export const LEVEL_STRONG_MIN = 0.7;
+export const LEVEL_OVERWHELMING_MIN = 0.9;
+export function levelStrength(level: FeelingLevel, core: string, emotion: string, otherWord?: string | null): number {
+  const d = defaultStrength(core, emotion, otherWord);
+  const r = (n: number): number => Math.round(n * 1000) / 1000;
+  switch (level) {
+    case "faint":
+      return r(0.4 * d);
+    case "mild":
+      return r(0.7 * d);
+    case "ordinary":
+      return d;
+    case "strong":
+      return r(Math.min(1, Math.max(LEVEL_STRONG_MIN, d + 0.2)));
+    case "overwhelming":
+      return r(Math.min(1, Math.max(LEVEL_OVERWHELMING_MIN, d + 0.4)));
+  }
+}
+
+/**
+ * Words before a feeling that say how much of it, not which (`deeply moved`,
+ * `a bit uneasy`) — each to the level it names, or null for one that names
+ * none (`feeling`, `quite`). Longest first, so `a little bit` beats `a little`.
+ */
+const LEVEL_INTENSIFIERS: readonly (readonly [string, FeelingLevel | null])[] = (
+  [
+    ["a little bit", "mild"], ["a little", "mild"], ["a bit", "mild"], ["a tad", "mild"], ["kind of", "mild"], ["sort of", "mild"],
+    ["kinda", "mild"], ["sorta", "mild"], ["somewhat", "mild"], ["mildly", "mild"], ["gently", "mild"],
+    ["slightly", "faint"], ["faintly", "faint"], ["barely", "faint"],
+    ["very", "strong"], ["really", "strong"], ["so", "strong"], ["deeply", "strong"], ["truly", "strong"], ["super", "strong"],
+    ["genuinely", "strong"], ["strongly", "strong"], ["intensely", "strong"], ["a lot", "strong"], ["most", "strong"], ["profoundly", "strong"],
+    ["extremely", "overwhelming"], ["incredibly", "overwhelming"], ["utterly", "overwhelming"], ["completely", "overwhelming"],
+    ["totally", "overwhelming"], ["overwhelmingly", "overwhelming"], ["immensely", "overwhelming"],
+    ["quite", null], ["rather", null], ["pretty", null], ["more", null], ["i feel", null], ["i felt", null], ["i'm", null], ["i am", null],
+    ["i was", null], ["feeling", null], ["felt", null], ["feel", null], ["am", null], ["was", null], ["being", null], ["got", null],
+    ["getting", null], ["became", null], ["become", null],
+  ] as const
+)
+  .slice()
+  .sort((a, b) => b[0].length - a[0].length);
+
+/**
+ * THE WORDS BEFORE A FEELING, READ AS ITS LEVEL (MW1): `deeply moved` is
+ * moved, strong — the word kept, the intensifier read rather than discarded
+ * (it used to make the whole phrase the writer's own word, at the default).
+ * The first word that names a level sets it; `barely` is read as faint here
+ * (a negation elsewhere never places a word). Null when nothing leads the
+ * word, or nothing would be left of it.
+ */
+export function readIntensifier(phrase: string): { word: string; level: FeelingLevel | null } | null {
+  let rest = phrase.trim().replace(/\s+/gu, " ");
+  let level: FeelingLevel | null = null;
+  let took = false;
+  for (;;) {
+    const lower = rest.toLowerCase();
+    const hit = LEVEL_INTENSIFIERS.find(([w]) => lower.startsWith(`${w} `));
+    if (hit === undefined) break;
+    if (level === null && hit[1] !== null) level = hit[1];
+    rest = rest.slice(hit[0].length + 1).trim();
+    took = true;
+  }
+  if (!took || rest.length === 0) return null;
+  return { word: rest, level };
+}
+
 export interface FeelingInput {
   readonly whose: string;
   /** One of the seven. Left out (or empty), the word's home core — only for a
@@ -117,6 +219,8 @@ export interface FeelingInput {
   readonly otherWord?: string;
   /** The intensity, 0..1, as recorded. Left out: the word's default. */
   readonly strength?: number;
+  /** MW1: the level said in words, read when `strength` is left out (`levelStrength`). Never stored as such. */
+  readonly level?: FeelingLevel;
   /** v11: how pleasant, −1..+1. Left out: the word's default, read when needed. */
   readonly valence?: number;
   /** What carried it. May be empty. */
@@ -417,9 +521,10 @@ export function checkFeelings(inputs: readonly FeelingInput[]): { rows: CheckedF
       core,
       emotion,
       otherWord,
-      // Left out, the word's default intensity, capped (`defaultStrength`);
-      // the writer's when given, and never rewritten.
-      strength: f.strength ?? defaultStrength(core, emotion, otherWord),
+      // Left out, the word's default intensity, capped (`defaultStrength`) —
+      // or, with a level said in words (MW1), that level around it; the
+      // writer's when given, and never rewritten.
+      strength: f.strength ?? (f.level !== undefined && (FEELING_LEVELS as readonly string[]).includes(f.level) ? levelStrength(f.level, core, emotion, otherWord) : defaultStrength(core, emotion, otherWord)),
       valence: f.valence ?? null,
       carriedBy,
       beneath: f.beneath ?? null,

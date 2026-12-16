@@ -595,6 +595,55 @@ function chapterAbouts(meta: Record<string, unknown>): Record<string, string> {
   return out;
 }
 
+/**
+ * A CHAPTER TITLE IS A LINE (OM27-A, 2026-12-15, the weak-writer review's
+ * P3(a)). A title past `CHAPTER_TITLE_LINE_CHARS`, or past
+ * `CHAPTER_TITLE_CUT_CHARS` with a text shorter than itself, is the chapter
+ * written into its heading: on the gpt-4.1-mini LoCoMo stores 155 of 228
+ * chapters had a title over 120 and a text under 200 ("Conversation on 25 May
+ * 2023 about …" under a 190-character account), and the title became the
+ * summary memory's title too. Opus stores and the author's own: none.
+ */
+export const CHAPTER_TITLE_LINE_CHARS = 160;
+/** The most a cut title keeps (`chapterTitleLine`). */
+export const CHAPTER_TITLE_CUT_CHARS = 100;
+
+/**
+ * The title as a line, and the text it heads. When the title is one
+ * (`CHAPTER_TITLE_LINE_CHARS`), both come back as they were. Else the title
+ * keeps its first sentence or clause, up to `CHAPTER_TITLE_CUT_CHARS` (at a
+ * comma, else a word, with "…", when none ends that soon), and the whole title
+ * goes first in the text, as its own paragraph: nothing is lost, and the
+ * chapter's words are where a reader of chapters looks. Pure; a second pass
+ * changes nothing.
+ */
+export function chapterTitleLine(title: string, text: string): { title: string; text: string } {
+  const t = title.trim();
+  const body = text.trim();
+  const long = t.length > CHAPTER_TITLE_LINE_CHARS || (t.length > CHAPTER_TITLE_CUT_CHARS && body.length < t.length);
+  if (!long) return { title, text };
+  const room = t.slice(0, CHAPTER_TITLE_CUT_CHARS + 1);
+  // The first sentence or clause end, past a few words.
+  // An initial ("J.K. Rowling") ends nothing.
+  const end = /(?<!\b[A-Z])[.;!?](?=\s)|\s[—–]\s|:\s|\n/g;
+  let cut: string | null = null;
+  for (let m = end.exec(room); m !== null; m = end.exec(room)) {
+    if (m.index >= 24) {
+      cut = room.slice(0, m.index).trimEnd();
+      break;
+    }
+  }
+  if (cut === null) {
+    const comma = room.lastIndexOf(", ");
+    if (comma >= 40) cut = room.slice(0, comma);
+  }
+  if (cut === null) {
+    const space = room.lastIndexOf(" ", CHAPTER_TITLE_CUT_CHARS - 1);
+    cut = `${(space >= 40 ? room.slice(0, space) : room.slice(0, CHAPTER_TITLE_CUT_CHARS - 1)).trimEnd()}…`;
+  }
+  return { title: cut, text: body.length === 0 ? t : `${t}\n\n${body}` };
+}
+
 export function appendChapter(
   store: Store,
   state: EpisodeState,

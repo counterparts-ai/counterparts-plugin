@@ -290,6 +290,13 @@ export interface RecallTunables {
    *  a veto: a turn that reaches it strongly still shows it. Why 0.5: light;
    *  about the margin an ordinary footnote clears its bar by. CAL. */
   HABITUATION_BAR_LIFT: number;
+  /** Owner rulings are never habituated (Mike, 12-15, board #183 item 2 option a):
+   *  a memory LT3-P's marker picks (`owner-preference.ts#aboutOwnerPreference`:
+   *  about the owner or us, not said by the counterpart or inferred) is left out
+   *  of who is habituated, however often it was rated 0. TURN OFF: set this to
+   *  `false` here (a release), or in a test `recallTunables: { HABITUATION_EXEMPT_RULINGS: false }`;
+   *  habituation then reads every memory as before. */
+  HABITUATION_EXEMPT_RULINGS: boolean;
 
   // ── LT3-D: hold back what keeps not helping (an experiment, 2026-12-01) ──
   // `demote.ts`. Runs only on a store with `"sessionArms": true`, while the
@@ -861,7 +868,11 @@ export const TUNABLES: RecallTunables = {
   SPREAD_SEEDS: 24,
   HOP_CEILING: 1,
 
-  SEE_ALSO_NAMED_IDS: true,
+  // true -> false (PP1 revert, 2026-12-15, ROADMAP): the bar (see-also'd rated at
+  // least as well as plain footnotes) missed a fourth time, days 69-85: 0.52 mean
+  // and 71% zero against 0.89 / 35%; both pre-registered tunes are no-ops on live
+  // data, and "ping" still has no edge to the rule. Undo: set it back to true.
+  SEE_ALSO_NAMED_IDS: false,
   SEE_ALSO_MAX: 2,
   SEE_ALSO_TITLE_BYTES: 100,
 
@@ -869,6 +880,7 @@ export const TUNABLES: RecallTunables = {
   HABITUATION_MIN_SESSIONS: 2,
   HABITUATION_CLEAR_SCORE: 2,
   HABITUATION_BAR_LIFT: 0.5,
+  HABITUATION_EXEMPT_RULINGS: true,
 
   // LT3-D, 2026-12-01: an experiment, Mike's store only (`demote.ts`).
   LT3D_HOLD: true,

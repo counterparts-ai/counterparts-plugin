@@ -206,6 +206,26 @@ export function runsNoNightChain(clientName: string | null | undefined): boolean
 }
 
 /**
+ * MCP CLIENTS SHOWN TO HAND THE MODEL A RESULT'S TEXT (DIR3b, 2026-12-15, the
+ * directory policy pass's O14 / 5.B). For these alone, on claude.ai, a long
+ * field (launch `prompt`, a question's `answer`) is sent once, in the text,
+ * and `structuredContent` says where it went (`server.ts#resultOnce`). EMPTY
+ * ON PURPOSE: nothing is cut until a probe shows the host reads the text. The
+ * probe: a tool whose text and `structuredContent` carry DIFFERENT words, asked
+ * about in a real chat on claude.ai, ChatGPT and Gemini (the 11-02 widget-probe
+ * server is the template). A host whose model quotes the text's words gets its
+ * exact `clientInfo.name` added here. Claude Code reads `structuredContent`
+ * alone (the 09-29 finding, `mcp/NOTES.md`), so it never belongs here.
+ * Mutable only so a test can add a name and take it out again.
+ */
+export const TEXT_READING_CLIENTS: Set<string> = new Set();
+
+/** Is this client shown to read the text copy (`TEXT_READING_CLIENTS`)? */
+export function readsText(clientName: string | null | undefined): boolean {
+  return typeof clientName === "string" && TEXT_READING_CLIENTS.has(clientName);
+}
+
+/**
  * A "NO FOLDER" SCRATCH WORKSPACE OF DESKTOP'S CODE TAB (2026-09-30, brief item
  * 10). A Code-tab session started without a folder runs in a directory Desktop
  * makes for it and deletes with the session —

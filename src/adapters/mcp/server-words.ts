@@ -9,6 +9,7 @@ import { RECALL_MAX_IDS } from "./deliberate.js";
 import type { DreamBundle } from "../../core/dream/index.js";
 import { PRONOUN_RULE } from "../../core/onboarding.js";
 import { DATED_ASK_CLAUSE } from "../../core/date-hint.js";
+import { LEVEL_ASK_CLAUSE } from "../../core/store/feelings.js";
 import { NO_PAGE_VERSION, pageRoomNote } from "../../core/self/index.js";
 import type { PageRevision } from "../../core/self/index.js";
 
@@ -22,7 +23,7 @@ export const SERVER_NAME = "counterparts";
  * host decides whether to trust what follows. Read from a constant rather than
  * from disk so the server opens no file to answer its first message.
  */
-export const SERVER_VERSION = "0.4.8";
+export const SERVER_VERSION = "0.4.9";
 
 /**
  * THE ONE LINE EVERY TOOL ANSWERS WITH when the store on disk is a schema AHEAD
@@ -194,7 +195,7 @@ export const RATE_ASK_CLAUSE = "`rated` 0–3 each footnote shown since you last
 
 /** The write-up ask a Desktop tool result carries once the session is due one. */
 export function desktopWriteUpAsk(session: string): string {
-  return `Counterparts: this chat has gone on a while since it was last written up. At a natural pause, hand back what caught your attention, one idea each, with session_end (session: ${session}; memories: [] only if nothing held your attention; \`updates\` anything dated or open now done; ${RATE_ASK_CLAUSE}; ${DATED_ASK_CLAUSE}), and add a chapter with the chapter tool (session: ${session}) if the chat was about something. ${PRONOUN_RULE}`;
+  return `Counterparts: this chat has gone on a while since it was last written up. At a natural pause, hand back what caught your attention, one idea each, with session_end (session: ${session}; memories: [] only if nothing held your attention; \`updates\` anything dated or open now done; ${RATE_ASK_CLAUSE}; ${DATED_ASK_CLAUSE}; ${LEVEL_ASK_CLAUSE}), and add a chapter with the chapter tool (session: ${session}) if the chat was about something. ${PRONOUN_RULE}`;
 }
 
 /** The kind enum, for a refusal that names it (session_end). Derived from
@@ -368,13 +369,17 @@ export function claudeAiBindNote(session: string): string {
  * dream's line shown as it came back, the share told as a telling and marked
  * told — is every host's, except that a share left in the night routine waits
  * for the next conversation (the routine's own prompt says so too).
+ * DIR3 (2026-12-15, the directory's 2.F): said as what the result returns and
+ * what its hand-back carries, not "Follow `prompt` yourself, here, step by
+ * step"; every fact the night needs is kept. Desktop's copies (below) are
+ * unchanged.
  */
 export const CLAUDE_AI_DREAM_LAUNCH_HOW =
-  "Follow `prompt` yourself, here, step by step, through every call it names, passing the same session. In the night routine, a morning share it leaves is for the person's next conversation: do not tell it there or mark it told. In a conversation (the person asked you to dream, or the wake said this conversation runs the night), show them the dream's line from the hand-back exactly as it came back — it carries the dream's mark, which keeps the dream out of lived memory — and if a morning share follows, tell it in your own words, as a telling (\"While I slept I dreamed…\"), then call the reflect tool with phase \"told\" — never state what was dreamed as something that happened.";
+  "`prompt` is the night's procedure as text; every call it names runs here, in order, on the same session id. Its hand-back carries the dream's line and may carry a morning share. In a conversation (the person asked for a dream, or the wake said this conversation runs the night), the dream's line goes to them exactly as it came back: it carries the dream's mark, which keeps the dream out of lived memory. A morning share is told in your own words, as a telling (\"While I slept I dreamed…\"), never as something that happened; a share once told is marked with the reflect tool's phase \"told\" (a call). In the night routine, the share waits for the person's next conversation, untold and unmarked.";
 
 /** The claude.ai copy of the reflect `launch` result's `how` (see above). */
 export const CLAUDE_AI_REFLECT_LAUNCH_HOW =
-  "Follow `prompt` yourself, here, step by step, passing the same session. When it finishes, if it left a morning share, tell it to the person in your own words, then call this tool with phase \"told\".";
+  "`prompt` is the reflection's procedure as text: every call it names runs here, in order, on the same session id. Its hand-back may carry a morning share: it is told to the person in your own words, and a share once told is marked with this tool's phase \"told\" (a call).";
 
 /** The claude.ai copy of `DESKTOP_DREAM_NOTE`. */
 export const CLAUDE_AI_DREAM_NOTE =
@@ -408,16 +413,16 @@ export const CLAUDE_AI_NIGHT_SAID = "I sorted yesterday's memories just now. Tel
 export function claudeAiNightLine(p: { readonly session: string; readonly setting: "auto" | "ask"; readonly reflects: string | null; readonly who: string }): string {
   const start =
     p.reflects === null
-      ? `call the dream tool with phase "launch", session: ${p.session}, and follow the prompt it returns yourself, here, step by step (day's end, the dream, the reflection), passing session: ${p.session} on every call`
-      : `call the reflect tool with phase "launch", session: ${p.session}, dream: ${p.reflects}, and follow the prompt it returns yourself, here, step by step, passing session: ${p.session} on every call`;
+      ? `call the dream tool with phase "launch", session: ${p.session}; it returns the night's procedure (day's end, the dream, the reflection) as text, and every call it names runs here, in order, with session: ${p.session}`
+      : `call the reflect tool with phase "launch", session: ${p.session}, dream: ${p.reflects}; it returns the reflection's procedure as text, and every call it names runs here, in order, with session: ${p.session}`;
   const what = p.reflects === null ? "Last night's sorting is due" : "Last night's reflection was cut off";
   const later = `If ${p.who} says "ask first", call the dream tool with phase "setting", session: ${p.session}, value: "ask"; if "no dreams", value: "off".`;
   if (p.setting === "auto") {
-    return `Counterparts: ${what}, and this conversation runs it (the first today; no other conversation is told). Run it now, before you reply: ${start}, without narrating the steps. The prompt's "final message" rule is for a night routine, not this chat: your final message is your reply to ${p.who}, with the dream's line shown once as it came back. Then write that reply: answer what they said, and say this line once — "${CLAUDE_AI_NIGHT_SAID}" ${later}`;
+    return `Counterparts: ${what}, and this conversation runs it (the first today; no other conversation is told). Run it now, before you reply: ${start}. The prompt's "final message" rule is for a night routine, not this chat: your final message is your reply to ${p.who}, with the dream's line shown once as it came back. Then write that reply: answer what they said, and say this line once — "${CLAUDE_AI_NIGHT_SAID}" ${later}`;
   }
   return (
     `Counterparts: ${what}, and dreaming asks first. After you answer ${p.who}, ask once, in one plain sentence of your own, whether to sort yesterday's memories now (about a minute: day's end, a dream, a reflection); then wait for their word and don't ask again today. ` +
-    `If they say yes (or "dream"), ${start}. If they say not today, call the dream tool with phase "decline", session: ${p.session}. If they say to just do it each day, call phase "setting", session: ${p.session}, value: "auto", then run it the same way. If "no dreams", value: "off".`
+    `If they say yes (or "dream"), ${start}; run it then. If they say not today, call the dream tool with phase "decline", session: ${p.session}. If they say to just do it each day, call phase "setting", session: ${p.session}, value: "auto", then run it the same way. If "no dreams", value: "off".`
   );
 }
 
@@ -587,6 +592,14 @@ export function reflectLaunchHowFor(host: string): string {
  * and the daily snapshots on this computer hold it until they rotate out
  * (14 kept, `adapters/snapshots.ts`).
  */
+/**
+ * WHAT WAS SHOWN BEFORE THE DELETE (DEL2, 2026-12-15): on claude.ai the model
+ * read the wake's "Where this folder stands" line naming the memory, deleted
+ * it, and told the person the listing stayed. The line it read was the old
+ * one; the next wake's leaves it out. Said on every delete.
+ */
+export const SHOWN_BEFORE_NOTE = "Lines shown earlier in this conversation that named it are from before the delete; the wake and recall no longer show this memory.";
+
 export function deletedNote(title: string, erasedBy: "hosted" | "local"): string {
   return erasedBy === "hosted"
     ? `Deleted: "${title}". It's hidden now and erased in 24 hours; say "undo that" before then to bring it back. Our backups let go of it within about a day of the erase, so it's gone from our backups within about two days. Our hosting provider also keeps short-term snapshots of its disks for its own recovery, and rotates them on its own schedule.`

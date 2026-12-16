@@ -119,6 +119,11 @@ export const LOGGED: { readonly names: ReadonlySet<string>; readonly suffixes: r
     "runner.done",
     // ...and where its time went, step by step (2026-10-30).
     "runner.steps",
+    // ...and what the transcript refresh read, added and left waiting, and the
+    // cache's daily vacuum (WK3, 2026-12-15: both were emitted and never kept,
+    // so neither W1's cost nor L1 step 2's vacuum could be read).
+    "runner.transcripts",
+    "runner.vacuum",
     // Refusals a process or a tool made by name.
     "runner.refused",
     "mcp.refused",

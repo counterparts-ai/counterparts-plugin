@@ -480,6 +480,7 @@ export function runCycle(opts: SleepOptions): CycleReport {
       out.versionsPruned = report.pruned;
       emit("sleep.versions.pruned", undefined, {
         count: report.pruned,
+        kept: report.kept ?? 0,
         cutoffDay: report.cutoffDay,
         retentionDays: report.retentionDays,
       });

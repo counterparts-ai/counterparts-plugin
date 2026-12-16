@@ -1619,7 +1619,7 @@ var resize2 = () => resize();
 // src/adapters/dashboard/web/pages/home/sections/start.js
 var NAMES = { claude: "Claude", chatgpt: "ChatGPT", gemini: "Gemini" };
 var OPEN = { claude: "https://claude.ai/new", chatgpt: "https://chatgpt.com/", gemini: "https://gemini.google.com/" };
-function startWords({ ai, hello, count }) {
+function startWords({ ai, hello, count, setup, first }) {
   const n = Math.max(0, Number(count) || 0);
   const connected = ai !== "none";
   const name = NAMES[ai] || "Your AI";
@@ -1631,9 +1631,10 @@ function startWords({ ai, hello, count }) {
   else
     heading = name + " is ready to remember you";
   const button = !connected ? { label: "Connect your AI", href: "/account" } : OPEN[ai] ? { label: "Open " + name, href: OPEN[ai] } : null;
-  const line = !connected ? n > 0 ? "Connect it again to keep going." : "Connect it to your AI to start." : null;
+  const line = !connected ? n > 0 ? first === true ? "Connect it to keep going." : "Connect it again to keep going." : "Connect it to your AI to start." : null;
   const hint = !connected || button === null ? null : n > 0 ? "Try asking: “What do you remember about me?”" : "Say hi, and tell it something about you.";
-  return { eyebrow: hello && connected ? "Welcome! Your memory is connected." : null, heading, line, button, hint };
+  const finish = connected && setup === true ? { label: "A few steps left to finish setup →", href: "/account" } : null;
+  return { eyebrow: hello && connected ? "Welcome! Your memory is connected." : null, heading, line, button, hint, finish };
 }
 function aiTag() {
   return meta("counterparts-ai");
@@ -1644,6 +1645,7 @@ function meta(name) {
 }
 var markup6 = `
     <section class="warm-start" id="warm-start" aria-labelledby="ws-head">
+      <p class="ws-finish" id="ws-finish" hidden><a id="ws-finish-link" href="/account"></a></p>
       <p class="ws-eyebrow" id="ws-eyebrow" hidden></p>
       <h2 class="ws-head" id="ws-head"></h2>
       <p class="ws-line" id="ws-line" hidden></p>
@@ -1667,7 +1669,9 @@ function mount4() {
 }
 function paint6({ count, newest }) {
   const ai = meta("counterparts-ai");
-  const w = startWords({ ai, hello: meta("counterparts-welcome") === "hello", count });
+  const w = startWords({ ai, hello: meta("counterparts-welcome") === "hello", count, setup: meta("counterparts-setup") === "unfinished", first: meta("counterparts-connect") === "first" });
+  byId("ws-finish-link").textContent = w.finish ? w.finish.label : "";
+  byId("ws-finish").hidden = !w.finish;
   text("ws-eyebrow", w.eyebrow);
   text("ws-head", w.heading);
   text("ws-line", w.line);
@@ -1708,8 +1712,8 @@ var statsMarkup = `
     <section class="warm-stats" id="warm-stats" aria-label="In numbers" hidden></section>`;
 function statCards(hero) {
   const out = [];
-  if (hero.day >= 1)
-    out.push(["Day " + (hero.day + 1).toLocaleString("en-US"), "since your first conversation"]);
+  if (hero.day >= 2)
+    out.push(["Day " + hero.day.toLocaleString("en-US"), "of use"]);
   if (hero.newToday > 0 && hero.newToday < hero.memories)
     out.push([hero.newToday.toLocaleString("en-US") + " new today", "remembered since this morning"]);
   return out;

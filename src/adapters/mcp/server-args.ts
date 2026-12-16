@@ -15,13 +15,16 @@ import {
   checkTraits,
   isStoreError,
   polesOf,
+  readIntensifier,
+  readLevelWord,
   recurrenceOfRow,
   repairEmotion,
   saidByOf,
   statusOf,
   stemTerm,
 } from "../../core/store/index.js";
-import type { AboutMark, FeelingInput, MemoryStatus, SaidBy, TraitInput } from "../../core/store/index.js";
+import type { AboutMark, FeelingInput, FeelingLevel, MemoryStatus, SaidBy, TraitInput } from "../../core/store/index.js";
+import { FEELING_LEVELS } from "../../core/store/index.js";
 import type { Kind } from "../../core/types.js";
 import type { DeliberateResult } from "./deliberate.js";
 import type { QuestionEmbedder } from "./server-options.js";
@@ -326,6 +329,19 @@ export function reminderEcho(deposit: DepositResult, dated: ReminderRead, today:
   const carried = deposit.reminder;
   if (carried !== undefined) {
     const unmoved = carried.moved ? {} : { unmoved: true };
+    // Not inherited: the words name another day (DB4). Said beside the `dateHint` that names it.
+    if (carried.eventDate === null && carried.namedOther !== undefined) {
+      return {
+        reminder: {
+          notCarried: carried.namedOther.was,
+          notCarriedRemind: carried.namedOther.remind,
+          from: carried.from,
+          ...unmoved,
+          ...(carried.alsoClosed === undefined ? {} : { alsoClosed: [...carried.alsoClosed] }),
+          note: `Not carried over: ${carried.from}'s date (${readableDate(carried.namedOther.was)}) is no longer on any live memory, because this names ${carried.namedOther.days.map((d) => readableDate(d)).join(" and ")} instead. This memory is undated until you give it an eventDate${carried.namedOther.remind === "plain" ? ' (send eventDate with remind: plain: the old one was a plain reminder)' : ""}.`,
+        },
+      };
+    }
     if (carried.eventDate === null) {
       return {
         reminder: {
@@ -763,6 +779,7 @@ function readFeelingsOrThrow(raw: unknown): FeelingsRead {
     const other = f["other_word"];
     const valence = f["valence"];
     const strength = f["strength"];
+    const level = typeof f["level"] === "string" ? readLevelWord(f["level"]) : undefined;
     if (carried !== undefined && typeof carried !== "string") return { refused: `feelings[${i}].carried_by is text.` };
     if (other !== undefined && typeof other !== "string") return { refused: `feelings[${i}].other_word is a word.` };
     // AT THE DOOR, `beneath` is an INDEX into this list and nothing else (review
@@ -777,6 +794,7 @@ function readFeelingsOrThrow(raw: unknown): FeelingsRead {
       ...(typeof core === "string" ? { core } : {}),
       emotion: f["emotion"] as string,
       ...(strength === undefined || strength === null ? {} : { strength: strength as number }),
+      ...(level === undefined ? {} : { level }),
       ...(valence === undefined || valence === null ? {} : { valence: valence as number }),
       ...(carried === undefined ? {} : { carriedBy: carried }),
       ...(other === undefined ? {} : { otherWord: other }),
@@ -1336,16 +1354,133 @@ export function parseFeelingString(s: string): Record<string, unknown> | null {
   return parseFeelingStrings(s)[0] ?? null;
 }
 
-/** `word (core)`, then optionally a break and what carried it: the core is one of the seven. */
-const CORE_IN_PARENS = new RegExp(`^([^()]+?)\\s*\\(\\s*(${CORE_EMOTIONS.join("|")})\\s*\\)\\s*(?:(?:[—–:;]|\\s-)\\s*)?(.*)$`, "isu");
+/**
+ * MW1 (2026-12-15): what a write hears when every feeling it sent was left at
+ * its ordinary strength — the default sits under the core's fast lane on
+ * purpose, so a feeling nobody weighed never makes a memory "strongly felt".
+ */
+export const LEVEL_HINT =
+  'Every feeling here was kept at its ordinary strength. When one was more or less than ordinary, name its level: "self: moved (strong) — …" (faint, mild, strong, overwhelming).';
 
-/** A label before a colon that names no one ("Note: happy", "Feeling: proud"): dropped, the feeling read. */
+/** MW1 review: what a feeling-now with no strength and no level hears — it changed nothing about the weight. */
+export const NOW_LEVEL_HINT =
+  'A feeling-now with no level keeps the memory as strongly held as it was. When it sits more or less strongly now, name a level: "<id>: calm (mild) — …" (faint, mild, strong, overwhelming).';
+
+/** A feeling sent with no strength and no level (`ordinary` said out loud is a level): the word's ordinary strength stands in, unweighed. */
+export function atOrdinary(f: Pick<FeelingInput, "strength" | "level">): boolean {
+  return f.strength === undefined && f.level === undefined;
+}
+
+/** MW1: some entry stored feelings, and every entry that did left them all at their ordinary strength. */
+export function allAtDefault(outcomes: readonly Record<string, unknown>[]): boolean {
+  const felt = outcomes.map((o) => o["feelings"] as { stored?: unknown; atDefault?: unknown } | undefined).filter((f) => f !== undefined && typeof f.stored === "number" && f.stored > 0);
+  return felt.length > 0 && felt.every((f) => f?.atDefault === true);
+}
+
+/** A FEELING LABEL before a colon that names no one ("Note: happy", "Feeling: proud"): dropped, the feeling read. */
 const FEELING_LABELS: ReadonlySet<string> = new Set(["note", "feeling", "feelings", "emotion", "emotions", "mood", "felt"]);
+
+/**
+ * A strength said as a number: `0.8`, `.8`, `1`, `80%`, `8/10`. A bare number
+ * past 1 (`8`) is not one (MW1 review): a score out of 10 is read only when it
+ * says so.
+ */
+const STRENGTH_NUMBER = /^(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+|\d{1,3}%|\d{1,2}(?:\.\d+)?\s*\/\s*10)$/u;
+
+/** A strength number as `readRanged` takes it: `8/10` → 0.8, `80%` → 80. */
+function strengthOf(text: string): number | null {
+  const t = text.replace(/\s+/gu, "");
+  const tenth = /^(\d{1,2}(?:\.\d+)?)\/10$/u.exec(t);
+  const n = tenth !== null ? Number(tenth[1]) / 10 : Number(t.replace(/%$/u, ""));
+  return Number.isFinite(n) ? n : null;
+}
+
+/** What a group in parentheses after a feeling's word said: its core, its level, a number. */
+interface FeelingMarks {
+  core?: string;
+  level?: FeelingLevel;
+  strength?: number;
+}
+
+/**
+ * THE PARENTHESES AFTER A FEELING'S WORD (MW1, 2026-12-15): `(strong)`,
+ * `(calm)`, `(calm, strong)`, `(0.8)` — a core of the seven, a level
+ * (`store/feelings.ts#readLevelWord`) or a strength, in any order. Null when
+ * anything in it is none of those: then it is the nuance, as before.
+ */
+function readMarks(inside: string): FeelingMarks | null {
+  const whole = inside.trim();
+  if (whole.length === 0) return null;
+  const level = readLevelWord(whole);
+  if (level !== undefined) return { level };
+  if (STRENGTH_NUMBER.test(whole) && strengthOf(whole) !== null) return { strength: strengthOf(whole) as number };
+  const out: FeelingMarks = {};
+  for (const raw of whole.split(/\s*[,;/]\s*|\s+/u)) {
+    const t = raw.trim().toLowerCase();
+    if (t.length === 0) continue;
+    const lv = readLevelWord(t);
+    if (isCoreEmotion(t) && out.core === undefined) out.core = t;
+    else if (lv !== undefined && out.level === undefined) out.level = lv;
+    else if (STRENGTH_NUMBER.test(t) && out.strength === undefined && strengthOf(t) !== null) out.strength = strengthOf(t) as number;
+    else return null;
+  }
+  return out.core === undefined && out.level === undefined && out.strength === undefined ? null : out;
+}
+
+/** A feeling's word with the marks after it taken off: `moved (strong)`, `moved 0.8`, `moved (calm) (strong)`. */
+function takeMarks(text: string): { word: string; rest: string; marks: FeelingMarks } {
+  let word = text;
+  let rest = "";
+  const marks: FeelingMarks = {};
+  const merge = (m: FeelingMarks): void => {
+    if (m.core !== undefined && marks.core === undefined) marks.core = m.core;
+    if (m.level !== undefined && marks.level === undefined) marks.level = m.level;
+    if (m.strength !== undefined && marks.strength === undefined) marks.strength = m.strength;
+  };
+  const head = /^([^()]+?)\s*\(([^()]*)\)\s*([\s\S]*)$/u.exec(text);
+  if (head !== null) {
+    const m = readMarks(head[2] as string);
+    if (m !== null) {
+      merge(m);
+      word = head[1] as string;
+      rest = head[3] as string;
+      // A second group straight after: `word (calm) (strong)`.
+      for (let again = /^\(([^()]*)\)\s*([\s\S]*)$/u.exec(rest); again !== null; again = /^\(([^()]*)\)\s*([\s\S]*)$/u.exec(rest)) {
+        const m2 = readMarks(again[1] as string);
+        if (m2 === null) break;
+        merge(m2);
+        rest = again[2] as string;
+      }
+      rest = rest.replace(/^(?:[—–:;,]|-\s)\s*/u, "");
+    }
+  }
+  // A number after ONE word, no parentheses: `moved 0.8 — …` (it used to be read as part of the word, and the
+  // feeling dropped). A bare number past 1 (`moved 8`) is set aside, not read; a phrase (`on cloud 9`) is left whole.
+  const num = /^([A-Za-z'-]+)\s+(\d+(?:\.\d+)?%?|\.\d+|\d{1,2}(?:\.\d+)?\s*\/\s*10)$/u.exec(word.trim());
+  if (num !== null && marks.strength === undefined) {
+    if (STRENGTH_NUMBER.test(num[2] as string) && strengthOf(num[2] as string) !== null) marks.strength = strengthOf(num[2] as string) as number;
+    word = num[1] as string;
+  }
+  return { word, rest, marks };
+}
+
+/** A feeling read from a string, its marks on it. */
+function marked(by: string, word: string, marks: FeelingMarks, carried: string): Record<string, unknown> {
+  return {
+    whose: by,
+    emotion: word,
+    ...(marks.core === undefined ? {} : { core: marks.core }),
+    ...(marks.strength !== undefined ? { strength: marks.strength } : marks.level !== undefined ? { level: marks.level } : {}),
+    ...(carried.trim().length === 0 ? {} : { carried_by: carried.trim() }),
+  };
+}
 
 /**
  * A string feeling, read as one feeling or several: `"self: happy, sad"` is
  * two (every comma-part a word or two), `"happy, because it shipped"` one
- * with its nuance. See `parseFeelingString`.
+ * with its nuance. A level or a core in parentheses after the word, or a
+ * number, is read onto it (MW1): `"self: moved (strong) — …"`. See
+ * `parseFeelingString`.
  */
 export function parseFeelingStrings(s: string): Record<string, unknown>[] {
   let rest = s.trim();
@@ -1369,18 +1504,28 @@ export function parseFeelingStrings(s: string): Record<string, unknown>[] {
     }
   }
   const by = whose ?? "self";
-  // A CORE IN PARENTHESES after the word (review of #822): "flibbertigibbet (calm) — rain" keeps
-  // the writer's own word on the core they name — the string form of the object's `core`.
-  const cored = CORE_IN_PARENS.exec(rest);
-  if (cored !== null) {
-    const word = (cored[1] as string).trim().replace(/[,.;!]+$/u, "").trim();
-    const carried = (cored[3] ?? "").trim();
-    if (word.length > 0) return [{ whose: by, emotion: word, core: (cored[2] as string).toLowerCase(), ...(carried.length === 0 ? {} : { carried_by: carried }) }];
-  }
-  // A list of feeling words ("happy, sad"): one feeling each, never the second in carried_by.
+  // A list of feeling words ("happy, sad", "happy (strong), sad"): one feeling each, never the second in carried_by.
   const parts = rest.split(",").map((p) => p.trim());
-  if (parts.length > 1 && parts.every((p) => /^[A-Za-z'-]+(?: [A-Za-z'-]+)?$/u.test(p))) {
-    return parts.map((p) => ({ whose: by, emotion: p }));
+  if (parts.length > 1) {
+    const each = parts.map((p) => takeMarks(p));
+    if (each.every((t) => t.rest.trim().length === 0 && /^[A-Za-z'-]+(?: [A-Za-z'-]+)?$/u.test(t.word.trim()))) {
+      return each.map((t) => marked(by, t.word.trim(), t.marks, ""));
+    }
+  }
+  // MARKS IN PARENTHESES after the word: a core (review of #822: "flibbertigibbet (calm) — rain" keeps
+  // the writer's own word on the core they name — the string form of the object's `core`), a level, a number.
+  const took = takeMarks(rest);
+  let trailing: FeelingMarks = {};
+  if (took.word !== rest) {
+    const word = took.word.trim().replace(/[,.;!]+$/u, "").trim();
+    if (word.length > 0 && !FEELING_BREAK.test(word)) return [marked(by, word, took.marks, took.rest)];
+    // A level last, after what carried it: `moved — the gift (strong)`. Only a level word as asked for
+    // (faint, mild, ordinary, strong, overwhelming): "(high)", a core or a number there is the nuance's.
+    const last = /\(\s*([A-Za-z]+)\s*\)\s*$/u.exec(rest);
+    if (took.rest.trim().length === 0 && last !== null && (FEELING_LEVELS as readonly string[]).includes((last[1] as string).toLowerCase())) {
+      trailing = took.marks;
+      rest = took.word.trim();
+    }
   }
   const cut = FEELING_BREAK.exec(rest);
   let word = rest;
@@ -1398,7 +1543,9 @@ export function parseFeelingStrings(s: string): Record<string, unknown>[] {
   // "happy, because it shipped": the comma before the break is not the word's.
   word = word.trim().replace(/[,.;!]+$/u, "").trim();
   if (word.length === 0) return [];
-  return [{ whose: by, emotion: word, ...(carried.trim().length === 0 ? {} : { carried_by: carried.trim() }) }];
+  // A number after the word, before the break: `moved 0.8 — …`.
+  const after = takeMarks(word);
+  return [marked(by, after.word.trim() || word, { ...trailing, ...after.marks }, carried)];
 }
 
 /**
@@ -1513,6 +1660,7 @@ async function fixFeeling(f: Record<string, unknown>, at: string, ctx: Normalize
     notes.drop(at, "emotion-missing", f);
     return null;
   }
+  readLevel(f, at, notes);
   if (f["carried_by"] === undefined) {
     for (const k of ["carriedBy", "because", "why", "what"]) {
       if (typeof f[k] === "string") {
@@ -1598,6 +1746,56 @@ async function fixFeeling(f: Record<string, unknown>, at: string, ctx: Normalize
     `"${shown(word)}" is not a feeling word this could place, so that one feeling was not kept (the memory was). To keep your word, name its core in parentheses after it: "self: ${shown(word)} (calm) — what carried it", the core one of ${CORE_EMOTIONS.join(", ")}.`,
   );
   return null;
+}
+
+/**
+ * A FEELING'S LEVEL, READ (MW1, 2026-12-15): `level` (or a level word sent
+ * as `strength`: "strong"), and the words before the feeling that say how
+ * much of it — `deeply moved` is moved, strong; `strong relief` is relief,
+ * strong. The word is kept; the level becomes its strength around the word's
+ * default when the store checks it (`store/feelings.ts#levelStrength`). A
+ * number in `strength` always wins over a level. A phrase on the wheel as it
+ * stands is never taken apart, and the words are taken off only when what is
+ * left is a feeling word this can place.
+ */
+function readLevel(f: Record<string, unknown>, at: string, notes: WriteNotes): void {
+  if (typeof f["strength"] === "string" && numberOf(f["strength"]) === null) {
+    const lv = readLevelWord(f["strength"]);
+    if (lv !== undefined) {
+      if (f["level"] === undefined) f["level"] = lv;
+      delete f["strength"];
+    }
+  }
+  if (f["level"] !== undefined && f["level"] !== null) {
+    const lv = typeof f["level"] === "string" ? readLevelWord(f["level"]) : undefined;
+    if (lv === undefined) {
+      notes.drop(`${at}.level`, "level-unknown", f["level"], "level is faint, mild, strong or overwhelming; the feeling was kept at its ordinary strength.");
+      delete f["level"];
+    } else f["level"] = lv;
+  } else delete f["level"];
+  const emotion = (f["emotion"] as string).trim();
+  if (emotion.toLowerCase() === "other" || lookupWord(emotion) !== undefined) return;
+  const placeable = (w: string): boolean => lookupWord(w) !== undefined || placeFeelingWord(w) !== null;
+  let word: string | null = null;
+  let level: FeelingLevel | null = null;
+  const lead = readIntensifier(emotion);
+  if (lead !== null && placeable(lead.word)) {
+    word = lead.word;
+    level = lead.level;
+  } else {
+    // Only a level word as asked for (MW1 review): "high alert" and "light relief" are their own words.
+    const first = /^([A-Za-z]+)\s+(\S[\s\S]*)$/u.exec(emotion);
+    const named = first === null ? "" : (first[1] as string).toLowerCase();
+    const lv = (FEELING_LEVELS as readonly string[]).includes(named) ? (named as FeelingLevel) : undefined;
+    if (first !== null && lv !== undefined && placeable(first[2] as string)) {
+      word = first[2] as string;
+      level = lv;
+    }
+  }
+  if (word === null) return;
+  f["emotion"] = word;
+  if (level !== null && f["level"] === undefined && f["strength"] === undefined) f["level"] = level;
+  notes.read(`${at}.emotion`, emotion, level === null ? word : `${word} (${level})`);
 }
 
 async function safePlace(place: MeaningPlacer, word: string): Promise<CoreEmotion | null> {

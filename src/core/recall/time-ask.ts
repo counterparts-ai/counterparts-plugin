@@ -327,6 +327,49 @@ const PASSIVE_BEFORE = new RegExp(
  */
 const pastAsk = (text: string): boolean => RANGE_PAST.test(text) || /\b(?:was|were|had|wasn['’]t|weren['’]t|hadn['’]t)\b/i.test(text);
 
+/**
+ * A question that looks forward (OM27-A, 2026-12-15, the weak-writer review's
+ * P4(i)): "the conference starting January 20", "what's planned for 1/8",
+ * "my upcoming trip on March 3". A closed list of forward words, and never a
+ * past one (`pastAsk`): "what did I plan for January 20" stays the one that
+ * has come.
+ */
+const FORWARD_ASK =
+  /\b(?:upcoming|coming|next|starting|starts|begins|scheduled|planned|planning|plans?|due|will|won['’]t|going to|gonna|ahead|expected|expecting|soon)\b|\b\w+['’]ll\b/i;
+/** A perfect tense ("I've been on it since", "has started") looks back, whatever forward word follows. */
+const PERFECT_ASK = /\bbeen\b|(?:\bhas|\bhave|['’]ve)\s+(?!planned\b|scheduled\b)\w+(?:ed|en)\b/i;
+const forwardAsk = (text: string): boolean => FORWARD_ASK.test(text) && !pastAsk(text) && !PERFECT_ASK.test(text);
+
+/**
+ * A yearless day asked forward (P4(i)): the coming one when it is nearer than
+ * the one `yearFor` picked, which is never ahead of today. In December, "the
+ * conference starting January 20" is next month's, not the one eleven months
+ * back; asked on 08-02, "starting September 15" is this year's, not last
+ * year's. Only ever moved forward, and only to the nearer: asked in March,
+ * "planned for January 20" stays the January just gone. A question with no
+ * forward word keeps `yearFor`'s ("on 5 December" asked in November).
+ */
+function forwardDay(day: string, text: string, today: string): string {
+  if (!forwardAsk(text)) return day;
+  const near = nearestYear(day, today);
+  return near > today ? near : day;
+}
+
+/**
+ * A yearless month asked forward (P4(i)), as `forwardDay`: the coming one when
+ * its first day is nearer today than the last day of `yearFor`'s. "What's
+ * coming up in January" asked in December is the coming January. The month
+ * we are in keeps its year.
+ */
+function forwardMonthYear(month: number, text: string, today: string): number {
+  const y = yearFor(month, today);
+  if (!forwardAsk(text)) return y;
+  const end = lastDayOf(y, month);
+  if (end >= today) return y;
+  const next = `${String(y + 1).padStart(4, "0")}-${pad(month)}-01`;
+  return daysBetween(today, next) < daysBetween(end, today) ? y + 1 : y;
+}
+
 /** Is this bound word "through" after a verb of going over ("walk me through")? Then it bounds nothing. */
 const throughVerb = (word: string, before: string): boolean => (word === "through" || word === "thru") && THROUGH_VERB.test(before);
 
@@ -550,7 +593,11 @@ function dated(
 ): TimeAsk {
   const cue = opts.cue ?? found;
   const b = boundOf(text, found);
-  if (b === null) return ask(cue, { from: firstDay, to: lastDay }, stretch, without(text, found));
+  if (b === null) {
+    // Asked forward, a yearless day is the coming one when that is nearer (P4(i)).
+    const day = opts.yearless === true && firstDay === lastDay ? forwardDay(firstDay, text, today) : firstDay;
+    return ask(cue, { from: day, to: day === firstDay ? lastDay : day }, stretch, without(text, found));
+  }
   // "Since 10/25" asked on 10-03 is last year's 10/25: this year's has not
   // come, so "since" would be empty and "after" only the future. "Before",
   // "until" and "by" keep this year's, which hides nothing that has happened
@@ -817,6 +864,11 @@ function rangeAsk(text: string, today: string): TimeAsk | null {
       y1 = monthDay(m1, a.day) > monthDay(m2, b.day) ? y2 - 1 : y2;
     } else {
       y1 = yearFor(m1, today);
+      // Asked forward with no bound word in front, the coming one when nearer (P4(i)).
+      if (!new RegExp(`\\b(${BOUND_ALT})\\s+$`, "i").test(text.slice(0, start))) {
+        const ahead = forwardDay(`${String(y1).padStart(4, "0")}-${pad(m1)}-${pad(a.day)}`, text, today);
+        y1 = Number(ahead.slice(0, 4));
+      }
       y2 = monthDay(m2, b.day) < monthDay(m1, a.day) ? y1 + 1 : y1;
     }
     const from = `${String(y1).padStart(4, "0")}-${pad(m1)}-${pad(a.day)}`;
@@ -941,7 +993,8 @@ function coarseRange(text: string, today: string, a: RangeEnd, b: RangeEnd): Tim
       y2 = b.year;
       y1 = k1 > k2 ? y2 - 1 : y2;
     } else {
-      y1 = yearFor(m1, today);
+      // Asked forward, the coming one when nearer (P4(i)).
+      y1 = forwardMonthYear(m1, text, today);
       y2 = k2 < k1 ? y1 + 1 : y1;
       // A range across the year end whose start month has come this year,
       // asked about the past, is the one just gone (review of #934): "what
@@ -1170,12 +1223,16 @@ function readOne(text: string, clock: { now: number; zone: string }): TimeAsk | 
   const event = /\b(around|during|at the time of)\s+((?:the|our|that|my)\s+(?!\d)[^?.!,;:]+)/i.exec(text);
   if (event !== null) {
     const words = (event[2] ?? "").trim().split(/\s+/);
-    const kept: string[] = [];
+    // The whole phrase, to its first question word or the end; the anchor's
+    // search words are its first six (DB4: a date past the sixth word was lost,
+    // "during the long quarterly budget review meeting on April 30" searched
+    // the meeting and dropped April 30).
+    const whole: string[] = [];
     for (const w of words) {
       if (PHRASE_STOP.has(w.toLowerCase())) break;
-      kept.push(w);
-      if (kept.length >= 6) break;
+      whole.push(w);
     }
+    const kept = whole.slice(0, 6);
     // "Our chats about the move": the topic is what the anchor searches, not "chats" (P1).
     const phrase = kept
       .join(" ")
@@ -1197,7 +1254,7 @@ function readOne(text: string, clock: { now: number; zone: string }): TimeAsk | 
       // the Q3 review"), nor a clock ("during the meeting at 3 PM"). A phrase
       // with no number ("during the move", "during the March retreat") is an
       // event, as before.
-      if (kept.some((w) => /\d/.test(w))) {
+      if (whole.some((w) => /\d/.test(w))) {
         const lead = event[1] as string;
         const stripped = `${text.slice(0, event.index)}${text.slice(event.index + lead.length)}`;
         const stated = readOne(stripped, clock);
@@ -1361,7 +1418,7 @@ function readOne(text: string, clock: { now: number; zone: string }): TimeAsk | 
   if (part !== null) {
     const month = monthOf(part[2] as string);
     if (month !== null) {
-      const said = partDays(yearFor(month, today), month, partOf(part[1] as string));
+      const said = partDays(forwardMonthYear(month, text, today), month, partOf(part[1] as string));
       return ask(part[0], said, FUZZY_STRETCH_DAYS, without(text, part[0]));
     }
   }
@@ -1373,9 +1430,10 @@ function readOne(text: string, clock: { now: number; zone: string }): TimeAsk | 
     const mayOk = name.toLowerCase() !== "may" || /\bMay\b/.test(inMonth[0]);
     if (month !== null && mayOk) {
       const yearText = inMonth[3] ?? inMonth[5];
-      const y = yearText !== undefined ? Number(yearText) : yearFor(month, today);
-      const first = `${String(y)}-${pad(month)}-01`;
       const isSince = (inMonth[1] ?? "").toLowerCase() === "since";
+      // Asked forward, the coming month when it is nearer (P4(i)); "since" keeps the one begun.
+      const y = yearText !== undefined ? Number(yearText) : isSince ? yearFor(month, today) : forwardMonthYear(month, text, today);
+      const first = `${String(y)}-${pad(month)}-01`;
       const found = inMonth[1] !== undefined ? inMonth[0].slice(inMonth[1].length).trim() : inMonth[0];
       return ask(
         inMonth[0].trim(),

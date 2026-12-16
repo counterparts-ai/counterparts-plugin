@@ -175,10 +175,10 @@ export interface TranscriptSession {
   readonly src: TranscriptSourceId;
   /** The folder it ran in, as the store names folders; null when the host said none. */
   readonly folder: string | null;
-  /** Its first and last turn's `at`. */
+  /** Its first and last turn's `at` (the spans source: its first and last span's, text or not). */
   readonly firstAt: number;
   readonly lastAt: number;
-  /** How many turns it holds now. */
+  /** How many turns it holds now (the spans source: at most this many; turn positions, before text is read). */
   readonly turns: number;
   /**
    * A cheap change token (lane S): when it is the same as at the last read,
@@ -229,7 +229,7 @@ export interface TurnRead extends TranscriptWindow {
 
 export interface TranscriptSource {
   readonly id: TranscriptSourceId;
-  /** The sessions with a turn in the window, oldest first by `firstAt`, then by id. */
+  /** The sessions with a turn in the window (the spans source: a span, text or not), oldest first by `firstAt`, then by id. */
   sessions(window?: TranscriptWindow): TranscriptSession[];
   /** One session by id, or undefined when this source doesn't hold it. Cheap: no listing. */
   session(id: string): TranscriptSession | undefined;

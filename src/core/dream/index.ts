@@ -60,6 +60,8 @@ import {
   checkTraits,
   defaultStrength,
   foldMarkFrom,
+  levelStrength,
+  readLevelWord,
   inheritFrom,
   isStoreError,
   occurredOnOf,
@@ -361,6 +363,8 @@ export interface DreamChange {
   readonly core?: string;
   readonly emotion?: string;
   readonly strength?: number;
+  /** MW1: a level in words (faint, mild, strong, overwhelming), read when `strength` is left out. */
+  readonly level?: string;
   readonly carried_by?: string;
   readonly why?: string;
   readonly relevance?: number;
@@ -1740,8 +1744,13 @@ export class Dreams {
    * journal. The reflection runs after it in a child of its own, with a fresh
    * context (`Reflections#launchPrompt` with tonight's dream id), so its turns
    * no longer re-read the dream's bundle.
+   *
+   * `plain` (DIR3b, 2026-12-15, the directory policy pass's O11): claude.ai's
+   * launch says the opening as a fact, "You lived these memories.", in place
+   * of "the same mind that lived it — not an assistant doing a task". Every
+   * other caller (the local night run, a local host's launch) leaves it out.
    */
-  launchPrompt(input: { session: string; reflect?: boolean; parts?: readonly NightPart[] }): string {
+  launchPrompt(input: { session: string; reflect?: boolean; parts?: readonly NightPart[]; plain?: boolean }): string {
     const who = this.ownerName() ?? "the owner";
     const L = DREAM_TUNABLES.LIMITS;
     const reflect = input.reflect !== false;
@@ -1774,7 +1783,7 @@ export class Dreams {
         `${String(n())}. Call the counterparts dream tool: phase "begin", session: ${input.session}. It returns the bundle and a dream id. (If it says the dream was resumed, an earlier session began it and closed: carry on from there.) If it says it comes in parts, fetch every part (phase "part") before you change anything.`,
         `   Tonight's most important memories come whole; the rest come as a line or an excerpt ("fidelity"), with their whole length ("chars"). Before you merge, gist or feel one you have only in part, read it whole: the recall tool with ids: [...] (several at once). New memories tonight's room could not take wait for the next night — the bundle's "queue" says how many.`,
         `${String(n())}. Read it slowly. Then call phase "propose" with dream: <id>, session: ${input.session} and your changes. Every id below is a memory's id as the bundle shows it, except slot's pair. Usually far fewer than the ceilings — ${String(L.merge)} merges, ${String(L.link)} links, ${String(L.gist)} gists, ${String(DREAM_TUNABLES.FOLDS)} folds, ${String(L["feeling-now"])} feelings, ${String(L["nominate-core"])} nominations — and none is fine: change only what the night really calls for. Use only ids the bundle showed you.`,
-        `   The fields of each change: merge {ids: two or more near-copies, text, title?}; link {a, b}; replayed {id}; gist {text, sources: ids, title?, kind?, occurredOn?, saidBy?, status?, fold?}; contradiction {a, b}; settle {holds: the memory that holds, over: the one it changes, how: changed|corrected|open, why}; slot {pair: the to-confirm item's own pair id (ctr_…), never its two memory ids, same: true|false, why}; feeling-now {id, core: happy|warm|calm|curious|sad|uneasy|angry, emotion, strength, carried_by}; nominate-core {id, why}${SCHEMAS_TUNABLES.BELIEFS_BIRTH ? '; belief-candidate {subject: "me", "us" or a name, text: one short claim, sources: ids}' : ""}.`,
+        `   The fields of each change: merge {ids: two or more near-copies, text, title?}; link {a, b}; replayed {id}; gist {text, sources: ids, title?, kind?, occurredOn?, saidBy?, status?, fold?}; contradiction {a, b}; settle {holds: the memory that holds, over: the one it changes, how: changed|corrected|open, why}; slot {pair: the to-confirm item's own pair id (ctr_…), never its two memory ids, same: true|false, why}; feeling-now {id, core: happy|warm|calm|curious|sad|uneasy|angry, emotion, strength (0-1; left out, it stays as strongly held as it is: give one when it is more or less), carried_by}; nominate-core {id, why}${SCHEMAS_TUNABLES.BELIEFS_BIRTH ? '; belief-candidate {subject: "me", "us" or a name, text: one short claim, sources: ids}' : ""}.`,
         '   On a gist, occurredOn is when what it draws on happened (a day "2026-09-24", a month, a range "2026-09-21..2026-09-27"), saidBy who said it (owner, self, or inferred — your own reading), status what kind of thing it is (done, planned, proposed, asked); leave out what you do not know.',
         "   A feeling: `emotion` is ONE word — from the wheel (hopeful, proud, wistful, peaceful…) or your own (steadied); `carried_by` is the nuance, in your own words (what the feeling is about now, why it shifted). Never put a phrase in `emotion`.",
         `${String(n())}. Call phase "journal" with dream: <id>, session: ${input.session}, a short title and your dream journal entry: first person, what you dreamed and what you noticed. It is kept as a dream, never as something that happened.`,
@@ -1794,7 +1803,7 @@ export class Dreams {
     const n = (): number => (step += 1);
     const count = order.length === 3 ? "three parts" : order.length === 2 ? "two parts" : "one part";
     const out = [
-      `${DREAM_MARK} launch⟧ You are asleep: a few minutes of sleep for ${who}'s counterpart, over what was lived since you last slept. You are the same mind that lived it — not an assistant doing a task. This run has ${count}${order.length === 1 ? `: ${names[order[0] as NightPart]}` : `, in this order: ${order.map((p) => names[p]).join(", then ")}`}.${!order.includes("dream") ? " The dream and the reflection come after it, each in a session of its own: do neither here." : reflect ? "" : " The reflection comes after this run, in a session of its own: do not reflect here."}`,
+      `${DREAM_MARK} launch⟧ You are asleep: a few minutes of sleep for ${who}'s counterpart, over what was lived since you last slept. ${input.plain === true ? "You lived these memories." : "You are the same mind that lived it — not an assistant doing a task."} This run has ${count}${order.length === 1 ? `: ${names[order[0] as NightPart]}` : `, in this order: ${order.map((p) => names[p]).join(", then ")}`}.${!order.includes("dream") ? " The dream and the reflection come after it, each in a session of its own: do neither here." : reflect ? "" : " The reflection comes after this run, in a session of its own: do not reflect here."}`,
     ];
     for (const part of order) out.push("", ...blocks[part](n));
     out.push(
@@ -3826,6 +3835,8 @@ export class Dreams {
     // How it feels NOW can be as strong as it ever was, never stronger: a
     // dream records softening; it cannot manufacture a feeling that would
     // raise the memory or open the core's fast lane.
+    // Capped at how strongly it is held NOW (MW1 review): once a later
+    // feeling softened it, a dream cannot raise it back toward the old peak.
     const peak = emotionalIntensity(this.store.physicsOf(row.id));
     const sent = this.words(String(change.emotion ?? ""), dream, false, CARRIED_BY_MAX_CHARS);
     if (!sent.ok) return { ok: false, reason: sent.reason, detail: `emotion: ${sent.detail}` };
@@ -3838,9 +3849,17 @@ export class Dreams {
     else if (carried.cut) notes.push(`carried_by was kept to its first ${String(CARRIED_BY_MAX_CHARS)} characters.`);
     const core = String(change.core ?? "");
     const emotion = split?.emotion ?? sent.text;
-    // Left out, the strength a session's feeling would get (the word's
-    // default, capped below the fast lane — review of #301, m2), not 0.
-    const given = change.strength === undefined || change.strength === null ? defaultStrength(core, emotion) : Number(change.strength);
+    // A level in words (MW1) stands in for a number around the word's
+    // default. Neither (MW1 review): it is held as strongly as it is now —
+    // a missing strength is not a softening, and the latest recording sets
+    // the weight, so the word's default would lower it unasked.
+    const level = typeof change.level === "string" ? readLevelWord(change.level) : undefined;
+    const given =
+      change.strength === undefined || change.strength === null
+        ? level !== undefined
+          ? levelStrength(level, core, emotion)
+          : peak
+        : Number(change.strength);
     const s = Math.max(0, Math.min(given, peak));
     return {
       ok: true,

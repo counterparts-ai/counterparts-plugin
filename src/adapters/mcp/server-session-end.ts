@@ -30,6 +30,8 @@ import {
   isHow,
   isKind,
   normalizeMemoryFields,
+  LEVEL_HINT,
+  allAtDefault,
   noneEndedEcho,
   noneEndsOf,
   readNoneWords,
@@ -242,6 +244,8 @@ export async function sessionEndTool(server: McpServer, args: Record<string, unk
       outcomes,
       // One line for the whole dump, when any entry came back with neighbours.
       ...(outcomes.some((o) => o["neighbours"] !== undefined) ? { neighboursHint: NEIGHBOURS_HINT } : {}),
+      // MW1: once for the dump, when every feeling stored in it was left at its ordinary strength.
+      ...(allAtDefault(outcomes) ? { levelHint: LEVEL_HINT } : {}),
       ...(handoff === null ? {} : { handoff }),
       ...(retired === null ? {} : { retired }),
       ...extra,
@@ -436,7 +440,7 @@ export async function depositEntries(
       // Review of #822: an entry with no words (often a close — `{updates, unresolved: false}`
       // alone) is refused; say what to send rather than leave the author to guess.
       ...(malformed === "CONTENT_MISSING" || malformed === "CONTENT_EMPTY" ? { detail: ENTRY_CONTENT_REQUIRED } : {}),
-      ...server["recordFeelings"](result, reader.feelings, model),
+      ...server["recordFeelings"](result, reader.feelings, model, false),
       ...server["readerOwnNote"](reader),
       ...server["readerHeldNote"](result),
       ...(server["readerSelfAbout"](result) ?? server["recordAbout"](result, reader.about)),

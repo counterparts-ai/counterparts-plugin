@@ -1264,6 +1264,8 @@ export interface FeelingPeak {
   feeling_peak?: number | null;
   /** v9: the same peak without the feelings a reflection recorded later. */
   feeling_peak_lived?: number | null;
+  /** NOT A COLUMN (MW1): 1 when a feeling was recorded later on the memory (`store.row()`). */
+  feeling_later?: number | null;
   /**
    * NOT A COLUMN (lane C, 2026-10-21): a belief's counted support, `{ sum,
    * days }` as JSON, from its box-2 meta row (`wave2.ts#recountSupport`), read
@@ -3264,6 +3266,8 @@ export function rowToPhysics(row: MemoryRow & FeelingPeak, today?: string | null
     // session, not a reflection's later ones). Absent on a read that did not
     // compute it — then physics falls back to `feelingPeak`.
     ...(row.feeling_peak_lived === undefined ? {} : { feelingPeakLived: row.feeling_peak_lived }),
+    // MW1: the latest recording stands alone (physics `emotionalIntensity`).
+    ...(row.feeling_later === 1 ? { feelingLater: true } : {}),
     consolidated: row.consolidated === 1,
     // v10 (physics §5.12): the settle's multiplier. Read tolerantly — a bare row reads 1.
     fade: typeof row.fade === "number" ? row.fade : 1,

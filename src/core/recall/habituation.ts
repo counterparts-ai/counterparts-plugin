@@ -23,10 +23,19 @@
  * never wrong, only sometimes slower. Written after each rating
  * (`Counterpart#rateShown`), never on the prompt path.
  *
+ * OWNER RULINGS ARE NEVER HABITUATED (2026-12-15, Mike's ruling, board #183
+ * item 2 option a; `HABITUATION_EXEMPT_RULINGS`, default on): a memory that
+ * `owner-preference.ts#aboutOwnerPreference` picks (LT3-P's marker: about the
+ * owner or us, and not said by the counterpart or inferred) is left out of who
+ * is habituated, however many sessions rated it 0. Applied where the ids are
+ * READ (`habituatedIds`, which has the store); the note and `habituatedFrom`
+ * keep counting every memory, so the switch is instant both ways.
+ *
  * Never throws: an unreadable note or row reads as nothing habituated.
  */
 import type { Store } from "../store/index.js";
 import type { RecallTunables } from "./tunables.js";
+import { aboutOwnerPreference } from "./owner-preference.js";
 
 /** The rating rows' event name (`counterpart-events.ts#RECALL_RATED_EVENT`; a test holds them equal — `recall/` does not import the composition root). */
 export const RATED_EVENT_NAME = "recall.rated";
@@ -97,9 +106,9 @@ export function habituationRows(store: Pick<Store, "eventLog">, day: number, t: 
 /**
  * Who is habituated on `day`, and in how many sessions each was rated 0: the
  * rows inside the window, in order, a useful rating clearing the zeros before
- * it. Pure.
+ * it. `exempt` names ids never counted (an owner ruling). Pure.
  */
-export function habituatedFrom(rows: readonly HabituationRow[], day: number, t: RecallTunables): Map<string, number> {
+export function habituatedFrom(rows: readonly HabituationRow[], day: number, t: RecallTunables, exempt?: (id: string) => boolean): Map<string, number> {
   const since = day - t.HABITUATION_WINDOW_DAYS + 1;
   const zeros = new Map<string, Set<string>>();
   for (const r of [...rows].sort((a, b) => a.seq - b.seq)) {
@@ -112,7 +121,7 @@ export function habituatedFrom(rows: readonly HabituationRow[], day: number, t: 
     }
   }
   const out = new Map<string, number>();
-  for (const [id, s] of zeros) if (s.size >= t.HABITUATION_MIN_SESSIONS) out.set(id, s.size);
+  for (const [id, s] of zeros) if (s.size >= t.HABITUATION_MIN_SESSIONS && exempt?.(id) !== true) out.set(id, s.size);
   return out;
 }
 
@@ -134,16 +143,56 @@ function readNote(store: Pick<Store, "cacheNote">): Note | null {
 }
 
 /**
- * THE PROMPT PATH'S READ: who is habituated on `day`. The note when it is
- * current, else the rows themselves (and nothing is written here). Never throws.
+ * The ids an owner ruling exempts, as a predicate for `habituatedFrom`: LT3-P's
+ * marker (`aboutOwnerPreference`) on the store's row. A row that can't be read
+ * is not exempt (the old behaviour). Undefined when the switch is off.
  */
-export function habituatedIds(store: Pick<Store, "eventLog" | "cacheNote">, day: number, t: RecallTunables): Map<string, number> {
+function rulingExempt(store: Pick<Store, "row">, t: RecallTunables): ((id: string) => boolean) | undefined {
+  if (!t.HABITUATION_EXEMPT_RULINGS) return undefined;
+  const memo = new Map<string, boolean>();
+  return (id) => {
+    let v = memo.get(id);
+    if (v === undefined) {
+      try {
+        v = aboutOwnerPreference(store.row(id));
+      } catch {
+        v = false;
+      }
+      memo.set(id, v);
+    }
+    return v;
+  };
+}
+
+/**
+ * THE PROMPT PATH'S READ: who is habituated on `day`. The note when it is
+ * current, else the rows themselves (and nothing is written here). Owner
+ * rulings are left out (`HABITUATION_EXEMPT_RULINGS`). Never throws.
+ */
+export function habituatedIds(store: Pick<Store, "eventLog" | "cacheNote" | "row">, day: number, t: RecallTunables): Map<string, number> {
   try {
     const note = readNote(store);
     const current = note !== null && note.through === newestSeq(store) ? note : habituationRows(store, day, t);
-    return habituatedFrom(current.rows, day, t);
+    return habituatedFrom(current.rows, day, t, rulingExempt(store, t));
   } catch {
     return new Map();
+  }
+}
+
+/**
+ * How many memories the exemption is holding out of habituation on `day`: the
+ * ones that would be habituated but for `HABITUATION_EXEMPT_RULINGS`. 0 when
+ * the switch is off. The CHECK-AFTER read's "held count of exempted rulings".
+ */
+export function habituationExempted(store: Pick<Store, "eventLog" | "cacheNote" | "row">, day: number, t: RecallTunables): number {
+  if (!t.HABITUATION_EXEMPT_RULINGS) return 0;
+  try {
+    const note = readNote(store);
+    const current = note !== null && note.through === newestSeq(store) ? note : habituationRows(store, day, t);
+    const without = habituatedFrom(current.rows, day, t, rulingExempt(store, t));
+    return habituatedFrom(current.rows, day, t).size - without.size;
+  } catch {
+    return 0;
   }
 }
 

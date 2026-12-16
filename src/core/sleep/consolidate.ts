@@ -380,8 +380,13 @@ export function selfRelevantFeeling(
   if (!IDENTITY_KINDS.includes(row.kind) || store.feelingsFor === undefined) return false;
   if (aboutMark(store, row) !== null || isPlan(store, row)) return false;
   try {
-    return store
-      .feelingsFor(row.id)
+    const rows = store.feelingsFor(row.id);
+    // THE LATEST RECORDING (MW1, 2026-12-15): with the door to later feelings
+    // open, a later recording that is not strongly felt shuts this door too —
+    // a feeling-now that softened it is how it sits now. Who may open it is
+    // unchanged (never a dream's; a later one only through the door).
+    if (acceptsReflected && !latestFeelings(rows).some((f) => feelingIsStrong(f))) return false;
+    return rows
       .some(
         (f) =>
           f.whose === "self" &&
@@ -394,6 +399,23 @@ export function selfRelevantFeeling(
   } catch {
     return false;
   }
+}
+
+/** The sources of a feeling recorded LATER — a dream's too, as `store.row()`'s `feeling_peak` reads them. */
+const RECORDED_LATER: readonly (string | null)[] = ["dream", ...LATER_FEELING_SOURCES];
+
+/**
+ * THE LATEST RECORDING'S FEELINGS (MW1, 2026-12-15): the feelings of the
+ * newest moment one was recorded LATER (a feeling-now, a dream's, a
+ * reflection's — one recording's feelings share a moment), else every
+ * feeling, felt at the time. The same reading as `store.row()`'s
+ * `feeling_peak`, so "strongly felt" and the intensity agree.
+ */
+export function latestFeelings<T extends { readonly source: string | null; readonly created_at?: number }>(rows: readonly T[]): readonly T[] {
+  const later = rows.filter((f) => RECORDED_LATER.includes(f.source));
+  if (later.length === 0) return rows;
+  const newest = Math.max(...later.map((f) => f.created_at ?? 0));
+  return later.filter((f) => (f.created_at ?? 0) === newest);
 }
 
 /** One stored feeling, as `feelingIsStrong` reads it. */
@@ -429,9 +451,13 @@ export function feelingIsStrong(f: FeltRow): boolean {
 export function stronglyFelt(store: Pick<SleepStore, "feelingsFor">, id: string, acceptsReflected: boolean): boolean {
   if (store.feelingsFor === undefined) return false;
   try {
-    return store
-      .feelingsFor(id)
-      .some((f) => (acceptsReflected || !(LATER_FEELING_SOURCES as readonly (string | null)[]).includes(f.source)) && feelingIsStrong(f));
+    const rows = store.feelingsFor(id);
+    // MW1 (2026-12-15): with the door open, the LATEST recording's feelings
+    // (`latestFeelings`, as `store.row()`'s `feeling_peak` reads them) — a
+    // feeling-now that softened it is how it sits now. Door closed: the lived
+    // rule, as before (anything felt at the time).
+    if (acceptsReflected) return latestFeelings(rows).some((f) => feelingIsStrong(f));
+    return rows.some((f) => !(LATER_FEELING_SOURCES as readonly (string | null)[]).includes(f.source) && feelingIsStrong(f));
   } catch {
     return false;
   }

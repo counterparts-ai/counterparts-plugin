@@ -14,7 +14,7 @@ import type { Store } from "../../core/store/index.js";
 import { RECALL_RATED_EVENT } from "../../core/counterpart.js";
 import { TUNABLES as ASSOCIATE_TUNABLES, edgeWeightAt } from "../../core/associate/index.js";
 import { TUNABLES as RECALL_TUNABLES } from "../../core/recall/tunables.js";
-import { habituatedIds } from "../../core/recall/index.js";
+import { habituatedIds, habituationExempted } from "../../core/recall/index.js";
 import { finding, num, payloadOf } from "./doctor-finding.js";
 import type { Finding } from "./doctor-finding.js";
 
@@ -39,6 +39,7 @@ export function feedbackLoopFindings(store: Store): Finding[] {
   let shownHabituated = 0;
   let atPointer = 0;
   let habituatedNow = 0;
+  let exemptedNow = 0;
   let floor = false;
   try {
     const rows = store.eventLog({ name: RECALL_RATED_EVENT, sinceDay: since, order: "desc", limit: FEEDBACK_ROWS });
@@ -68,6 +69,7 @@ export function feedbackLoopFindings(store: Store): Finding[] {
       if (edgeWeightAt({ src: e.src, dst: e.dst, weight: e.weight, lastDay: e.last_day }, day, ASSOCIATE_TUNABLES) >= w) atPointer += 1;
     }
     habituatedNow = habituatedIds(store, day, RECALL_TUNABLES).size;
+    exemptedNow = habituationExempted(store, day, RECALL_TUNABLES);
   } catch {
     return [];
   }
@@ -81,7 +83,7 @@ export function feedbackLoopFindings(store: Store): Finding[] {
       "feedback-loop",
       "green",
       "Feedback loop",
-      `${detail}. ${String(atPointer)} ${atPointer === 1 ? "link" : "links"} at or above the quiet-pointer weight (${pointerLinkWeight().toFixed(2)}). ${String(habituatedNow)} ${habituatedNow === 1 ? "memory" : "memories"} habituated now; ${String(shownHabituated)} habituated ${shownHabituated === 1 ? "showing" : "showings"} got through anyway` +
+      `${detail}. ${String(atPointer)} ${atPointer === 1 ? "link" : "links"} at or above the quiet-pointer weight (${pointerLinkWeight().toFixed(2)}). ${String(habituatedNow)} ${habituatedNow === 1 ? "memory" : "memories"} habituated now (${String(exemptedNow)} owner ${exemptedNow === 1 ? "ruling" : "rulings"} exempt); ${String(shownHabituated)} habituated ${shownHabituated === 1 ? "showing" : "showings"} got through anyway` +
         (floor ? ". More rows than were read: the counts are a floor" : ""),
       "",
       {
@@ -96,6 +98,7 @@ export function feedbackLoopFindings(store: Store): Finding[] {
         together,
         atPointer,
         habituatedNow,
+        exemptedNow,
         shownHabituated,
         floor,
       },

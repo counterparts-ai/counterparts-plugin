@@ -99,7 +99,7 @@ import { homedir } from "node:os";
 
 import { NONESSENTIAL_TRAFFIC_ENV, UPDATE_CHECK_ENV, UPDATE_OFF_KEY, askedOff, updateSwitch } from "../update-check.js";
 import type { UpdateSwitch } from "../update-check.js";
-import { CLAUDE_AI_HOST, CODEX_HOST, CODEX_HOST_NAME, CODE_TAB_ENTRYPOINT, DEFAULT_HOST, DESKTOP_HOST, DESKTOP_SCOPE, chatScopeOf, claudeCodeEnvMarker, hostOfClient, isChatHost, isPseudoScope, isReaderHost, NO_NIGHT_CHAIN_SEEN_KEY, runsNoNightChain, wordingFor } from "../hosts.js";
+import { CLAUDE_AI_HOST, CODEX_HOST, CODEX_HOST_NAME, CODE_TAB_ENTRYPOINT, DEFAULT_HOST, DESKTOP_HOST, DESKTOP_SCOPE, chatScopeOf, claudeCodeEnvMarker, hostOfClient, isChatHost, isPseudoScope, isReaderHost, NO_NIGHT_CHAIN_SEEN_KEY, readsText, runsNoNightChain, wordingFor } from "../hosts.js";
 import { READER_FEELINGS_META_KEY, READER_SAID_BY_META_KEY, READER_US_META_KEY, isCounterpartIdentityRow, readerLabel, writesReaderSelf, writesReaderUs } from "../../core/reader-note.js";
 import type { ReaderSelf } from "../../core/reader-note.js";
 import { PLUGIN_ROOT_ENV, recordedForThisCopy } from "../plugin.js";
@@ -279,6 +279,7 @@ import type { TranscriptsOption } from "./transcripts.js";
 import { MANUAL_HANDLE, MANUAL_PATH, findSection, installedManual, manualAsk, manualIndexText } from "./manual.js";
 import { DELETED_HANDLE, heldList, heldWakeLine, holdForRemoval, releaseHold, removalRefusal } from "../../core/removal-hold.js";
 import { mentionCount, mentionPlaces, mentionWords, undoMentionWords } from "../../core/self/mentions.js";
+import { titleCutWords } from "../../core/self/deleted-titles.js";
 import { SET_DOWN_HANDLE, lineOnPage, preparePage, readSetDowns } from "../../core/self/set-down.js";
 import { nominateStory } from "../../core/self/stories.js";
 import { SET_DOWN_LIMITS } from "../../core/self/tunables.js";
@@ -309,6 +310,7 @@ import {
   TITLE_ASKED_NOTE,
   chatWordsFor,
   claudeAiInstructions,
+  SHOWN_BEFORE_NOTE,
   deletedNote,
   claudeAiNightLine,
   NO_CHAIN_NIGHT_LINE,
@@ -348,6 +350,9 @@ import {
   isKind,
   meaningPlacer,
   normalizeMemoryFields,
+  LEVEL_HINT,
+  NOW_LEVEL_HINT,
+  atOrdinary,
   noneEndedEcho,
   noneEndsOf,
   readNoneWords,
@@ -435,6 +440,8 @@ export class McpServer {
    * `clientName` stands in. Set for one `handle`; calls on one server run one at a time.
    */
   private callClient: string | null | undefined = undefined;
+  /** The field this call's result sends once (`resultOnce`), cut at the end of `call`; null: none. */
+  private onceField: string | null = null;
   /** This call carried a connection id the door doesn't know (GW1 review: after a deploy): no night line, no claim. */
   private callUnknownConnection = false;
   /** The claude.ai trial's canary, said in `instructions` only (`McpServerOptions.canary`). */
@@ -841,6 +848,7 @@ export class McpServer {
     // Calls arrive one at a time over stdio, so one slot is enough.
     this.writeTripped = null;
     this.partHanded = null;
+    this.onceField = null;
     // CLAUDE DESKTOP: WHICH SESSION IS THIS CALL (2026-09-30) — bound per call,
     // before anything reads `this.session`, and let go when the call ends.
     // `wake` binds nothing: it makes the session. Nothing here writes in a place
@@ -875,8 +883,9 @@ export class McpServer {
       const served = desktopCall ? this.afterDesktopCall(name, result as ToolResult) : (result as ToolResult);
       const out = this.withinCeiling(name, args, this.withUpdateNotice(name, served));
       this.writePart(out);
-      return out;
+      return this.sendOnce(out);
     } finally {
+      this.onceField = null;
       this.callSession = null;
       this.callBoundBy = null;
       this.callRefusal = null;
@@ -2278,7 +2287,9 @@ export class McpServer {
       if (!done.ok) return { recorded: 0, reason: done.reason };
       const recorded = done.feelings.filter((f) => f.ok && f.reason === "recorded-later").length;
       this.emit("mcp.remember.feelingsNow", undefined, { sent: list.length, recorded });
-      return { recorded, results: done.feelings };
+      // MW1: every one sent without a strength or a level kept the memory as strongly held as it was — said.
+      const unweighed = recorded > 0 && items.every((f) => typeof f["strength"] !== "number" && f["level"] === undefined);
+      return { recorded, results: done.feelings, ...(unweighed ? { levelHint: NOW_LEVEL_HINT } : {}) };
     } catch (err) {
       return { recorded: 0, reason: "threw", detail: String((err as Error).message ?? err) };
     }
@@ -2399,9 +2410,12 @@ export class McpServer {
         this.dropHeldNotice(id);
         // WHAT WAS WRITTEN ABOUT IT (DEL1): the wake shows those sentences again; what was cut stays cut, and says so.
         const said = undoMentionWords(this.counterpart.dropMentionsOf(id));
+        // THE TITLES THE DELETE TOOK OFF (DEL2) come back: that cut was the delete's own, not one asked for.
+        const titles = this.counterpart.restoreTitlesOf(id);
         // Back in the wake at the next turn-end's render (WS1): nothing was shown that should not be.
         markWakeBehind(store, "removal");
-        return { ok: true, reason: out.reason, id, title: out.title, note: `Back: "${out.title}" is a memory again, as it was.${said === null ? "" : ` ${said}`}` };
+        const back = titles === 0 ? "" : " Its title is back on what was named after it.";
+        return { ok: true, reason: out.reason, id, title: out.title, note: `Back: "${out.title}" is a memory again, as it was.${back}${said === null ? "" : ` ${said}`}` };
       }
       // HOSTED'S NIGHTS RUN IN THE PERSON'S CHAT (HN1), so the env marks
       // above never see them: while this store has a dream begun and not yet
@@ -2452,7 +2466,12 @@ export class McpServer {
       // recorded by place and sentence key (never words), so the wake leaves
       // them out from now on and the night rewrites them. "Remove it now"
       // (`now`) cuts them at once — on a second ask too, a turn later.
-      const mentioned = this.counterpart.recordMentionsOf(id, store.heldProse(id));
+      const words = store.heldProse(id);
+      const mentioned = this.counterpart.recordMentionsOf(id, words);
+      // A TITLE THAT QUOTES IT (DEL2, 2026-12-15): a chapter, or its summary,
+      // named after the memory loses that name at once — a name is not prose
+      // and does not wait for the night; an undo puts it back.
+      const titlesCut = this.counterpart.cutTitlesOf(id, words);
       const cut = cutNow ? this.counterpart.cutMentions({ ids: [id], by: "session", night: false, session: this.session }) : null;
       this.emit("mcp.remember.remove.mentions", id, { places: mentionCount(mentioned), cut: cut === null ? false : cut.items > 0 });
       if (out.reason === "already-held" && cut !== null && cut.items > 0) this.republishWake();
@@ -2478,12 +2497,15 @@ export class McpServer {
         erasedAfter: new Date(out.erasableAt).toISOString(),
         note: [
           deletedNote(out.title, this.removalOpts.erasedBy ?? "local"),
+          titleCutWords(titlesCut),
           mentionWords(mentioned, { cut: cut !== null && cut.items > 0, here: this.scope, nightRuns: this.counterpart.dreams.setting() !== "off", pageWaits: cut?.pageWaits === true }),
+          SHOWN_BEFORE_NOTE,
         ]
           .filter((x): x is string => x !== null)
           .join(" "),
         ...(mentionCount(mentioned) === 0 ? {} : { alsoMentioned: mentionPlaces(mentioned, { here: this.scope }) }),
         ...(cut === null ? {} : { cut: { page: cut.page, summaries: cut.summaries, handoffs: cut.handoffs } }),
+        ...(titlesCut.chapters + titlesCut.summaries === 0 ? {} : { titlesCut }),
       };
     } catch (err) {
       return { ok: false, reason: "threw", detail: String((err as Error).message ?? err) };
@@ -2720,7 +2742,8 @@ export class McpServer {
    */
   private stillDatedNear(deposit: DepositResult, dated: ReminderRead, sentStatus: unknown, siblings: readonly string[], session: string | null): Record<string, unknown> {
     if (!deposit.deposited || deposit.memoryId === null || deposit.occurrence !== undefined) return {};
-    const closed = deposit.reminder !== undefined && deposit.reminder.eventDate === null;
+    // A date left behind for another day named (DB4) ended no obligation.
+    const closed = deposit.reminder !== undefined && deposit.reminder.eventDate === null && deposit.reminder.namedOther === undefined;
     const declared = (deposit.proposal?.updates?.declared ?? null) !== null;
     const meant = declared && (("fields" in dated && dated.fields.eventDate === null) || sentStatus === "done");
     if (!closed && !meant) return {};
@@ -2877,13 +2900,16 @@ export class McpServer {
   private dateHintOf(deposit: DepositResult, dated: ReminderRead, title: unknown, text: unknown, sentStatus: unknown): Record<string, unknown> {
     const older = undatedReminderWarning(deposit, dated, title, text);
     if ("refused" in dated || !deposit.deposited || deposit.memoryId === null) return older;
-    if ("eventDate" in dated.fields || deposit.reminder !== undefined) return older;
+    // A revision whose date was not inherited because its words name another day (DB4) is hinted too.
+    if ("eventDate" in dated.fields || (deposit.reminder !== undefined && deposit.reminder.namedOther === undefined)) return older;
     const status = typeof sentStatus === "string" ? sentStatus : (deposit.facts?.status ?? null);
-    const days = dateHints({ title, text, status }, this.today());
+    // The days the carry declined on, as it read them (its day may be the writer's, not today).
+    const declined = deposit.reminder?.namedOther?.days;
+    const days = declined !== undefined ? declined.map((day) => ({ day, words: day })) : dateHints({ title, text, status }, this.today());
     if (days.length === 0) return older;
     const id = deposit.memoryId;
     if (!this.counterpart.observer) this.telemetry(() => void noteDateHintShown(this.counterpart.store, id, days));
-    return { dateHint: dateHintNote(id, days), dateHintDays: days.map((d) => d.day) };
+    return { dateHint: dateHintNote(id, days, deposit.reminder?.namedOther?.remind === "plain"), dateHintDays: days.map((d) => d.day) };
   }
 
   /**
@@ -3646,7 +3672,7 @@ export class McpServer {
         page: r.page,
         ...(r.time === null
           ? {}
-          : { time: r.time.soft === true ? "soft" : r.time.thin !== undefined ? "thin" : r.fromBefore?.early !== undefined ? "early" : (r.time.anchor?.kind ?? "window") }),
+          : { time: r.time.soft === true ? "soft" : r.time.thin !== undefined ? "thin" : r.fromBefore?.early !== undefined ? "early" : r.fromBefore?.after === true ? "after" : r.fromBefore?.ahead === true ? "told-before" : (r.time.anchor?.kind ?? "window") }),
         ...(r.tail.length === 0 ? {} : { tail: r.tail.map((t) => t.id) }),
       };
     } else {
@@ -3740,7 +3766,7 @@ export class McpServer {
     this.noteRecall(dreamRow, 0, question, false, shipped, ids, key);
     this.markSeen(ids, key);
     this.noteAsked(ids, key, question);
-    if (dreams.length === 0) return this.result(payload, false);
+    if (dreams.length === 0) return this.resultOnce(payload, "answer");
     this.emit("mcp.recall.nights", undefined, { dreams: dreams.length, why: dreams.map((d) => d.why).join(",") });
     // A dream is recalled (its reach widens, `dream/recalled.ts`) when the
     // question PROMPTED it — matched by words or meaning on a question that
@@ -3749,7 +3775,7 @@ export class McpServer {
     // product word here), and not a dream beside an ordinary answer: a list
     // shown credits nothing (the 09-14 rule for memories). Review of #663.
     if (naming) for (const d of dreams) if (TOUCHING_WHYS.has(d.why)) this.noteDreamTouched(d.night.id, "asked");
-    return this.result(shipped, false);
+    return this.resultOnce(shipped, "answer");
   }
 
   /**
@@ -5143,6 +5169,8 @@ export class McpServer {
     deposit: DepositResult,
     inputs: readonly FeelingInput[],
     model: string | undefined,
+    /** Say the level hint here (remember); `session_end` says it once for the call. */
+    hint: boolean = true,
   ): Record<string, unknown> {
     if (inputs.length === 0) return {};
     // A note that did not land (a duplicate, a gate) takes its feelings with it
@@ -5195,6 +5223,9 @@ export class McpServer {
           ...(added.repairs.length === 0
             ? {}
             : { repaired: added.repairs.map((r) => ({ index: r.index, field: r.field, now: r.now, note: r.note })) }),
+          // MW1 (2026-12-15): every feeling left at its ordinary strength — said,
+          // so a feeling that was more or less than ordinary gets its level next time.
+          ...(added.ids.length > 0 && inputs.every(atOrdinary) ? { atDefault: true, ...(hint ? { levelHint: LEVEL_HINT } : {}) } : {}),
         },
       };
     } catch (err) {
@@ -5724,6 +5755,50 @@ export class McpServer {
       structuredContent: payload,
       ...(isError ? { isError: true } : {}),
     };
+  }
+
+  /**
+   * ONE FIELD SENT ONCE ON CLAUDE.AI (DIR3b, 2026-12-15, the directory policy
+   * pass's O14 / 5.B): the night's `prompt` (dream and reflect launch) and a
+   * question's `answer` are long, and `result` puts the whole payload in both
+   * the text and `structuredContent`. Served as claude.ai (`placeHost`) to a
+   * client SHOWN to hand the model the text (`hosts.ts#TEXT_READING_CLIENTS`,
+   * empty until a probe fills it), the field rides in the text alone, and
+   * `structuredContent` says where it went (`inText`). Every other client,
+   * Claude Code included, gets both, as every local host does.
+   *
+   * ONLY A CALL WHOSE OWN CONNECTION NAMES ITS CLIENT (the door's `client`): a
+   * connection the door doesn't know, one with no id, or no name keeps both.
+   * `clientName` (whoever initialized last) is never trusted for this.
+   *
+   * MARKED HERE, CUT LAST (`sendOnce`, at the end of `call`): a result is
+   * rebuilt from its `structuredContent` on the way out (the unbound note, the
+   * Desktop extras, the net), and a field already cut would be lost from both.
+   */
+  private resultOnce(payload: Record<string, unknown>, field: string): ToolResult {
+    const client = this.callClient;
+    if (this.placeHost === CLAUDE_AI_HOST && typeof client === "string" && !this.callUnknownConnection && readsText(client)) this.onceField = field;
+    return this.result(payload, false);
+  }
+
+  /** `resultOnce`'s cut: only when a text item carries the very same field, so the field is never lost. */
+  private sendOnce(out: ToolResult): ToolResult {
+    const field = this.onceField;
+    this.onceField = null;
+    if (field === null || !(field in out.structuredContent)) return out;
+    const value = out.structuredContent[field];
+    const carried = out.content.some((c) => {
+      if (c.type !== "text") return false;
+      try {
+        const p = JSON.parse(c.text) as unknown;
+        return p !== null && typeof p === "object" && (p as Record<string, unknown>)[field] === value;
+      } catch {
+        return false;
+      }
+    });
+    if (!carried) return out;
+    const { [field]: _sent, ...rest } = out.structuredContent;
+    return { ...out, structuredContent: { ...rest, inText: field } };
   }
 
   private emit(

@@ -224,6 +224,13 @@ export interface MemoryPhysics {
    * (a physics object built without it) falls back to `feelingPeak`.
    */
   feelingPeakLived?: number | null;
+  /**
+   * MW1 (2026-12-15): a feeling was recorded LATER on this memory (a
+   * feeling-now, a dream's, a reflection's), so `feelingPeak` is that latest
+   * recording's and stands alone as its intensity — the numeric `emotional`
+   * no longer holds it up (`physics.emotionalIntensity`). Absent: false.
+   */
+  feelingLater?: boolean;
   consolidated: boolean;
   /**
    * v10 (2026-09-29, physics §5.12): a multiplier on strength, 1 until a

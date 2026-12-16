@@ -194,7 +194,7 @@ import type {
   PaceOptions,
   Substance,
 } from "./episodes.js";
-import { chapterHosts } from "./episodes.js";
+import { chapterHosts, chapterTitleLine } from "./episodes.js";
 import { HOST_META_KEY } from "../reader-note.js";
 import {
   backfillJournalCopies,
@@ -4045,6 +4045,18 @@ export class Self {
     // and a credential in one landed durably before this gate existed (found by
     // the composition root's caller-universality test, fixed the same day). The
     // gate's text — possibly redacted — is what gets written, never the draft.
+    // A CHAPTER TITLE IS A LINE (OM27-A, P3(a)): on the episode's first
+    // chapter, the one whose title is kept, a title that is the chapter
+    // written into its heading moves whole to the head of the text, before
+    // the gate, and keeps its first clause (`chapterTitleLine`). A later
+    // chapter's title is not stored, so it is left as it came.
+    if (opts.title !== undefined && this.episodeState(sessionId, d).episodeId === null) {
+      const line = chapterTitleLine(opts.title, text);
+      if (line.title !== opts.title) {
+        text = line.text;
+        opts = { ...opts, title: line.title };
+      }
+    }
     const verdict = this.gate({ text, handles: [], sessionId });
     if (!verdict.ok) {
       this.emit("self.episode.chapter.refused", sessionId, {

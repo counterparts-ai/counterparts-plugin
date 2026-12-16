@@ -819,6 +819,9 @@ export function recordCoverage(
         from: localDate(s.firstAt, opts.zone),
         to: localDate(s.lastAt, opts.zone),
         state: e.state,
+        // CT1's read (WK3, 2026-12-15): how many of the stretch's pieces came
+        // after a compaction its record predates. 0 when there was no cut.
+        compactionTail: e.compactionTail,
       };
       if (e.owed) {
         owed += 1;

@@ -53,6 +53,7 @@ import { newNightRunId } from "../../core/dream/index.js";
 import { DREAM_TUNABLES } from "../../core/dream/tunables.js";
 import { PRONOUN_RULE, coverFinish, meetingHold } from "../../core/onboarding.js";
 import { DATED_ASK_CLAUSE } from "../../core/date-hint.js";
+import { LEVEL_ASK_CLAUSE } from "../../core/store/feelings.js";
 import type { DreamOffer } from "../../core/dream/index.js";
 import type { BoundaryKind } from "../../core/remember/index.js";
 import { existsSync } from "node:fs";
@@ -623,7 +624,7 @@ export function openHereLine(open: readonly { readonly id: string; readonly titl
 export function stopAsk(sessionId: string, chapter: number, open: readonly { readonly id: string; readonly title: string }[] = []): string {
   const here = openHereLine(open);
   return [
-    `${STOP_ASK_OPENER} 1) hand back what caught your attention since you last wrote, one idea each — what you read, what they said, what happened — with the counterparts session_end tool, session: ${sessionId}. \`handoff\` only if work here is unfinished (replaces yours); \`retireHandoff\` others now done, or yours if no \`handoff\`; \`updates\` anything dated or open now done; ${OPEN_MEANS}; ${RATE_CLAUSE}; ${DATED_ASK_CLAUSE}. ${PRONOUN_RULE}`,
+    `${STOP_ASK_OPENER} 1) hand back what caught your attention since you last wrote, one idea each — what you read, what they said, what happened — with the counterparts session_end tool, session: ${sessionId}. \`handoff\` only if work here is unfinished (replaces yours); \`retireHandoff\` others now done, or yours if no \`handoff\`; \`updates\` anything dated or open now done; ${OPEN_MEANS}; ${RATE_CLAUSE}; ${DATED_ASK_CLAUSE}; ${LEVEL_ASK_CLAUSE}. ${PRONOUN_RULE}`,
     `2) Write chapter ${String(chapter)} with the counterparts chapter tool, session: ${sessionId}.`,
     ...(here === null ? [] : [here]),
   ].join("\n");

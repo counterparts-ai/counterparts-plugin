@@ -296,8 +296,9 @@ export const RECALL_CREDIT_EVENT = "recall.credit";
  * `Counterpart#rateShown`, `ref` the session. Per rating its id, score (0–3),
  * lane (`loud` / `footnotes` / `pointers` / `asked` / `opened`) and whether
  * it was also named in `drewOn` at that boundary; the coverage since the
- * session's previous rating row; the refusals by reason. Ids and scores only,
- * never text. Nothing reads it to act; `recall/probe.ts#probeRatings` reads it
+ * session's previous rating row; the refusals by reason. Since 2026-12-15
+ * (FR2 part A) a rating may also carry `lineEnough` (yes/no; absent = unknown).
+ * Ids and scores only, never text. Nothing reads it to act; `recall/probe.ts#probeRatings` reads it
  * to report.
  */
 export const RECALL_RATED_EVENT = "recall.rated";

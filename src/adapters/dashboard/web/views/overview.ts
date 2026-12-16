@@ -22,7 +22,7 @@ import type { BarRow, ChapterRow, ContestedRow } from "./rows.js";
 import { LOG_CEILING, absenceFor, census, countMap } from "./shared.js";
 import { selfMap } from "./self-map.js";
 import type { SelfMap } from "./self-map.js";
-import { NEWEST_LINES, addWritten, isWritten, newestWritten, todayView } from "./today.js";
+import { NEWEST_LINES, addWritten, homeTally, isWritten, newTodayIn, newestWritten, todayView } from "./today.js";
 import type { TodayView, WrittenByDay } from "./today.js";
 import { starterNotes } from "../../../../core/told.js";
 
@@ -54,7 +54,8 @@ export interface Hero {
   readonly newToday: number;
   /** The starter memories (S1), counted apart from `memories`. */
   readonly starter: number;
-  /** The lived day (0 on the first): the hosted home's "Day N" card (WARM3). */
+  /** The lived day (`Store#livedDay`: days of use; 0 until the first boundary advances the clock, which makes the
+   *  first day 1): the day the wake, the self page and the hosted home's "Day N" card all say (MV1), as is. */
   readonly day: number;
 }
 
@@ -341,11 +342,12 @@ export function homeView(src: DashboardSource): HomeView {
   const written: WrittenByDay = new Map();
   let starter = 0;
   for (const id of store.list({ archived: false })) {
-    // Census's rules (`shared.ts#census`): a memory on a hold is left out, and the journal is not a memory.
-    if (denied.has(id)) continue;
+    // Census's rules (`today.ts#homeTally`, the move-in's count too): a memory on a hold is left out, and the
+    // journal is not a memory.
     const row = store.row(id);
-    if (row === undefined || isJournal(row)) continue;
-    if (told.has(id)) {
+    const tally = homeTally(row, id, told, denied);
+    if (tally === null || row === undefined) continue;
+    if (tally === "starter") {
       starter += 1;
       continue;
     }
@@ -353,7 +355,8 @@ export function homeView(src: DashboardSource): HomeView {
     if (isWritten(row, id, denied)) addWritten(written, row, id);
   }
   const memories = counted.length;
-  const newToday = (written.get(day) ?? []).length;
+  // Written today on the calendar (`today.ts#writtenToday`): a moved-in or rested store's last day of use is not today.
+  const newToday = newTodayIn(store, written);
   return {
     hero: {
       headline: heroHeadline({ day, lived: !(day === 0 && memories === 0), owner: ownerName(src), memories, newToday, starter }),

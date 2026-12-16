@@ -32,9 +32,10 @@
  *   - `scanActive` lists `{ type: "memory" }`, so the page can never enter a
  *     briefing lane as an element and be trimmed as one.
  *
- * Old VERSIONS of the page take the ordinary retention (owner ruling 1, 2026-09-18):
- * `pruneSupersededVersions` deletes by `version_day` alone and has no exemption
- * to make one for, which is the behaviour that ruling asked for.
+ * Old VERSIONS of the page are KEPT, at any age (owner, 2026-12-15: "yes keep
+ * all of those"), reversing ruling 1 of 2026-09-18, which had them take the
+ * ordinary 90-day retention. `store#pruneSupersededVersions` exempts this row in
+ * its SQL, keyed on `meta.role = SELF_PAGE_ROLE`, on every store, local and hosted.
  *
  * **The role is invisible to `schemas/`** — `toMetaRecord` returns null for any
  * role but entity, belief and current-state, so the page is skipped by the

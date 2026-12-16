@@ -210,6 +210,8 @@ import {
 } from "./deliberate.js";
 import type { ExcerptFocus } from "./deliberate.js";
 import { isTold } from "../../core/told.js";
+import { MENTION_CUT_REVISE_REASON, pendingKeys, shownBody } from "../../core/self/mentions.js";
+import { TITLE_CUT_REASON, TITLE_RESTORE_REASON } from "../../core/self/deleted-titles.js";
 import { readerNoteLine } from "../../core/reader-note.js";
 import { CODEX_HOST, CODEX_HOST_NAME } from "../hosts.js";
 
@@ -694,6 +696,17 @@ export interface FactsResult {
      * from after the window, not before it.
      */
     readonly early?: string;
+    /**
+     * Set when a stated window holds no match and none lies before it, but
+     * some lie after it (OM27-A, P4(ii)): `items` are the best of those, and
+     * `of` counts them.
+     */
+    readonly after?: true;
+    /**
+     * Set when a stated window still to come holds no match (OM27-A fix
+     * round): `items` are the best told before it, none due in or after it.
+     */
+    readonly ahead?: true;
   };
   /**
    * The title tail: up to `FACTS_TAIL_SIZE` matches after this page's, in
@@ -1066,9 +1079,19 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
       if (best === null || score > best.score || (score === best.score && id < best.id)) best = { id, score };
     }
     const row = best === null ? undefined : rows.get(best.id);
-    const date = row === undefined ? null : (parseCalendarDate(row.occurred_on ?? "")?.first ?? learnedOf(row, zone));
+    // An event dated to a month or a range of days is all of it, as the
+    // window reads a row's date (`inWindow`), not its first day (OM27-A,
+    // P4(iii)): "around the move", the move dated 2024-05, is May give or
+    // take the stretch, not 04-29..05-03. A day stays a day; a year-only date
+    // is still read as its first day (a whole year is no anchor).
+    const stated = row === undefined ? null : parseCalendarDate(row.occurred_on ?? "");
+    // A range past a month long is read as its first day, as a year is: a season is no anchor (review of #1004).
+    const whole = stated !== null && (stated.precision === "month" || (stated.precision === "range" && daysBetween(stated.first, stated.last) <= 31));
+    const date = row === undefined ? null : whole && stated !== null ? stated.text : (stated?.first ?? learnedOf(row, zone));
     if (date !== null && best !== null) {
-      window = { from: addDays(date, -FACTS_ANCHOR_DAYS), to: addDays(date, FACTS_ANCHOR_DAYS) };
+      const from = whole && stated !== null ? stated.first : date;
+      const to = whole && stated !== null ? stated.last : date;
+      window = { from: addDays(from, -FACTS_ANCHOR_DAYS), to: addDays(to, FACTS_ANCHOR_DAYS) };
       anchor = { kind: "event", phrase, date, id: best.id };
     } else {
       // Nothing names it: the phrase stays part of the question, and nothing is filtered by time.
@@ -1511,12 +1534,15 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
 
   // ── near-duplicates, walked in order as far as this page needs ─────────
   const bodies = new Map<string, { title: string | null; body: string }>();
+  // A journal's, summary's or handoff's sentences about a deleted memory, left
+  // out as the wake leaves them until the night cuts them (DEL1, DEL2).
+  const pending = safe(() => pendingKeys(store), null);
   const read = (id: string): { title: string | null; body: string } | null => {
     const held = bodies.get(id);
     if (held !== undefined) return held;
     try {
       const doc = store.readProse(id);
-      const got = { title: doc.title ?? null, body: doc.body };
+      const got = { title: doc.title ?? null, body: pending === null ? doc.body : shownBody(store, id, doc.body, pending) };
       bodies.set(id, got);
       return got;
     } catch {
@@ -1583,6 +1609,10 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
   // of the page's results. Page 1 only.
   const before: FactItem[] = [];
   let beforeOf = 0;
+  /** The block holds the best few from AFTER the window (P4(ii)), not before it. */
+  let after = false;
+  /** The block holds the best few told before a window still to come that holds nothing. */
+  let toldAhead = false;
   // ── a stated time before anything remembered (HR2, OM10's P-E) ─────────
   // "Is my birth date 1982-10-08?" opened a window in 1982 on a store that
   // begins in 2025: nothing can be inside it, so the fence said nothing and
@@ -1700,11 +1730,102 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
       take([...byScore].sort(byBlend), FACTS_FROM_BEFORE_OPEN_SIZE, FACTS_BEFORE_OPEN_BAR * rankBar);
       picks.sort(byBlend);
     }
+    // ── nothing inside, nothing before: the best few AFTER it (OM27-A, P4(ii)) ──
+    // A stated window (a day, a range, a week, a month) that holds no match
+    // and has none before it, with matches after it, showed "Nothing matched"
+    // over every one of them (BEAM Bl092: 78 matches, all after the window).
+    // P-E's "nothing is dated that early" covers it only when the window ends
+    // before the store's first dated day, which one unrelated early row
+    // blocks. Its best `FACTS_FROM_BEFORE_SIZE` from after the window are
+    // shown under a label that says plainly none is from the time asked
+    // (`fromBefore.after`); never results, never in `matched`. Not an open
+    // start or end ("until", "before", "as of", "after", "since" ask for the
+    // state then), an anchor, a soft word or a clock.
+    if (
+      byScore.length === 0 &&
+      matched === 0 &&
+      time !== null &&
+      time.anchor === null &&
+      time.soft !== true &&
+      time.clock === null &&
+      window.from !== OPEN_START &&
+      window.to !== OPEN_END &&
+      !/^since\b/i.test(time.cue)
+    ) {
+      const later = [...beyond.values()]
+        .filter((c) => {
+          const weakBar = told(c.id) ? topAll : topAllLived;
+          if (weakBar > 0 && c.score < FACTS_WEAK_FRACTION * weakBar) return false;
+          return afterWindow(rows.get(c.id) as RecallRow, window, zone);
+        })
+        .sort(order);
+      if (later.length > 0) {
+        beforeOf = later.length;
+        after = true;
+        take(later, FACTS_FROM_BEFORE_SIZE, 0);
+        // Shown whole, as TW1's picks are (not an open end's additions).
+        for (const c of picks) tw1.add(c);
+      }
+    }
     for (const c of picks) {
       const r = rows.get(c.id) as RecallRow;
       const faded = r.type === "memory" && safe(() => hasFaded(store.physicsOf(c.id), day), false);
       const item = factItem(ctx, c, r, read(c.id) as { title: string | null; body: string }, pairs, w.tokens, w.weights, today, zone, null, canName, faded, dueLine(r, undefined));
       before.push(tw1.has(c) ? item : { ...item, edge: true });
+    }
+  }
+  // ── a window still to come that holds nothing (OM27-A fix round) ──────
+  // "What's the conference starting January 20 about?" asked in December,
+  // the plan written on the day it was TOLD (occurred 12-10, no reminder
+  // date: a weak writer's shape) holds no row inside the coming window, and
+  // the page was empty. Its best `FACTS_FROM_BEFORE_SIZE` told before the
+  // window are shown under their own label, never as results, page 1 only,
+  // and only for a stated window (no anchor, soft word or clock) with topic
+  // words and nothing inside. A row with a reminder date on or after the
+  // window's first day, or a repeat, is never one (`beforeWindow`): that is
+  // what made #904 turn the before-block off for windows to come (a reminder
+  // due after the window read as an answer).
+  if (
+    early === null &&
+    before.length === 0 &&
+    window !== null &&
+    ahead !== null &&
+    !onlyTime &&
+    page === 1 &&
+    matched === 0 &&
+    outside > 0 &&
+    w.tokens.length > 0 &&
+    time !== null &&
+    time.anchor === null &&
+    time.soft !== true &&
+    time.clock === null
+  ) {
+    const fenced = window;
+    const earlier = [...beyond.values()]
+      .filter((c) => {
+        const weakBar = told(c.id) ? topAll : topAllLived;
+        if (weakBar > 0 && c.score < FACTS_WEAK_FRACTION * weakBar) return false;
+        return beforeWindow(rows.get(c.id) as RecallRow, fenced, zone, chapterDates, repeats);
+      })
+      .sort(order);
+    const picks: Candidate[] = [];
+    for (const c of earlier) {
+      if (picks.length >= FACTS_FROM_BEFORE_SIZE) break;
+      const doc = read(c.id);
+      if (doc === null) continue;
+      const toks = likeness(doc);
+      if (keptLikeness.some((k) => alike(k, toks) >= FACTS_NEAR_DUPLICATE)) continue;
+      keptLikeness.push(toks);
+      picks.push(c);
+    }
+    if (picks.length > 0) {
+      beforeOf = earlier.length;
+      toldAhead = true;
+      for (const c of picks) {
+        const r = rows.get(c.id) as RecallRow;
+        const faded = r.type === "memory" && safe(() => hasFaded(store.physicsOf(c.id), day), false);
+        before.push(factItem(ctx, c, r, read(c.id) as { title: string | null; body: string }, pairs, w.tokens, w.weights, today, zone, null, canName, faded, dueLine(r, undefined)));
+      }
     }
   }
   // The title tail: the next matches, one line each, from what the walk kept.
@@ -1775,7 +1896,7 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
     page,
     pages,
     memories,
-    ...(before.length === 0 ? {} : { fromBefore: { items: before, of: beforeOf, ...(early === null ? {} : { early }) } }),
+    ...(before.length === 0 ? {} : { fromBefore: { items: before, of: beforeOf, ...(early === null ? {} : { early }), ...(after ? { after: true as const } : {}), ...(toldAhead ? { ahead: true as const } : {}) } }),
     tail,
     ...(alsoDue === undefined ? {} : { alsoDue }),
     faded: fadedMatched,
@@ -1861,12 +1982,21 @@ function factItem(
 
   // Earlier: in-place versions whose words differ, then `changed` pairs it holds.
   const earlier: EarlierVersion[] = [];
-  const versions = safe(() => store.versions(c.id), []);
+  const all = safe(() => store.versions(c.id), []);
+  // NOTHING FROM BEFORE A CUT (DEL1, DEL2): a version a deleted memory's cut
+  // kept holds the words or the title it took, and so may any before it.
+  let lastCut = -1;
+  all.forEach((v, i) => {
+    if (v.reason === MENTION_CUT_REVISE_REASON || v.reason === TITLE_CUT_REASON) lastCut = i;
+  });
+  const versions = all.slice(lastCut + 1).filter((v) => v.reason !== TITLE_RESTORE_REASON);
+  // The stored words, beside the shown ones: a version that differs only by what the reader leaves out is no earlier reading.
+  const stored = safe(() => store.row(c.id)?.body ?? doc.body, doc.body);
   for (const v of [...versions].reverse()) {
     // A journal's own appends are not earlier readings of it: each is the
     // current body's prefix (`episode-append` was listed until 2026-10-15),
     // and since then an append keeps no version at all (`store#appendBody`).
-    if (v.body.length === 0 || v.body === doc.body || v.reason === "episode-chapter" || v.reason === "episode-append") continue;
+    if (v.body.length === 0 || v.body === doc.body || v.body === stored || v.reason === "episode-chapter" || v.reason === "episode-append") continue;
     earlier.push({
       text: plainLine(v.title ?? v.body, 60),
       learned: v.learned_on.length > 0 ? v.learned_on : null,
@@ -2397,9 +2527,13 @@ function beforeLines(r: FactsResult, today: string, excerpt: number, withEdge = 
   const of = Math.max(b.length, r.fromBefore?.of ?? 0);
   const early = r.fromBefore?.early;
   const out = [
-    early === undefined
-      ? `outside the window, from before it (the best ${String(b.length)} of ${String(of)}; not in the time asked):`
-      : `nothing is dated that early (the first dated is ${shortDate(early, today)}); the best ${String(b.length)} of ${String(of)} outside the window:`,
+    early !== undefined
+      ? `nothing is dated that early (the first dated is ${shortDate(early, today)}); the best ${String(b.length)} of ${String(of)} outside the window:`
+      : r.fromBefore?.after === true
+        ? `nothing from the time asked; from after it instead (the best ${String(b.length)} of ${String(of)}; not in the time asked):`
+        : r.fromBefore?.ahead === true
+          ? `nothing is dated or due then; the best ${String(b.length)} of ${String(of)} told before it (not in the time asked):`
+        : `outside the window, from before it (the best ${String(b.length)} of ${String(of)}; not in the time asked):`,
   ];
   // What the open end added past TW1's picks is shown at 300 (HR2, after LC1).
   for (const m of b) out.push(...itemLines(m, "-", today, m.edge === true ? Math.min(excerpt, RECALL_EXCERPT_CHARS) : excerpt, undefined, null));
