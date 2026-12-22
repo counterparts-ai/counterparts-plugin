@@ -6,11 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/src/adapters/plugin-run.sh",
-              "hook"
-            ]
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/src/adapters/plugin-run.sh\" hook"
           }
         ]
       }
@@ -20,11 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/src/adapters/plugin-run.sh",
-              "hook"
-            ]
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/src/adapters/plugin-run.sh\" hook"
           }
         ]
       }
@@ -34,11 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/src/adapters/plugin-run.sh",
-              "hook"
-            ]
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/src/adapters/plugin-run.sh\" hook"
           }
         ]
       }
@@ -48,11 +36,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/src/adapters/plugin-run.sh",
-              "hook"
-            ]
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/src/adapters/plugin-run.sh\" hook"
           }
         ]
       }
@@ -62,11 +46,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/src/adapters/plugin-run.sh",
-              "hook"
-            ]
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/src/adapters/plugin-run.sh\" hook"
           }
         ]
       }
