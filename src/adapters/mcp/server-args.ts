@@ -23,9 +23,14 @@ import {
   statusOf,
   stemTerm,
 } from "../../core/store/index.js";
-import type { AboutMark, FeelingInput, FeelingLevel, MemoryStatus, SaidBy, TraitInput } from "../../core/store/index.js";
+import type { AboutMark, FeelingInput, FeelingLevel, MemoryStatus, SaidBy, Store, TraitInput } from "../../core/store/index.js";
 import { FEELING_LEVELS } from "../../core/store/index.js";
+import { redactSecrets, scanSecrets } from "../../core/encode/index.js";
 import type { Kind } from "../../core/types.js";
+import { holdsUntilOf } from "../../core/types.js";
+import { holdsUntilDate } from "../../core/remember/proposals.js";
+import { TUNABLES as REMEMBER_TUNABLES } from "../../core/remember/tunables.js";
+import { HOLDS_UNTIL_NOTE, removedLine } from "./server-words.js";
 import type { DeliberateResult } from "./deliberate.js";
 import type { QuestionEmbedder } from "./server-options.js";
 
@@ -536,6 +541,22 @@ export function ownPlumbingEcho(deposit: DepositResult): Record<string, unknown>
   };
 }
 
+/**
+ * WHAT A RULE OR FACT HOLDS UNTIL, said back (FL3, 2026-12-16, switch
+ * `remember.HOLDS_UNTIL`): a `settlesWhen` sent without `unresolved: true` is
+ * kept as `holdsUntil`, and the answer says so, so a writer who meant an open
+ * item learns it at once. Nothing when the memory names none.
+ */
+export function holdsEcho(store: Store, deposit: DepositResult): Record<string, unknown> {
+  if (!REMEMBER_TUNABLES.HOLDS_UNTIL || !deposit.deposited || deposit.memoryId === null) return {};
+  try {
+    const holds = holdsUntilOf(store.readProse(deposit.memoryId).meta);
+    return holds === null ? {} : { holdsUntil: holds, holdsUntilNote: HOLDS_UNTIL_NOTE };
+  } catch {
+    return {};
+  }
+}
+
 export function threadOf(deposit: DepositResult): Record<string, unknown> {
   const t = deposit.thread;
   if (t === undefined) return {};
@@ -577,7 +598,7 @@ export function readWriteFacts(rec: Record<string, unknown>, today: string): Fac
   const sent: { occurredOn?: string | null; saidBy?: SaidBy | null; status?: MemoryStatus | null } = {};
   const dropped: { field: string; note: string }[] = [];
   const notes: string[] = [];
-  const said = (v: unknown): string => (typeof v === "string" ? `"${v.slice(0, 64)}"` : "(not text)");
+  const said = (v: unknown): string => (typeof v === "string" ? `"${redactSecrets(v).slice(0, 64)}"` : "(not text)");
   const date = rec["occurredOn"];
   if (date === null) sent.occurredOn = null;
   else if (date !== undefined) {
@@ -709,7 +730,7 @@ export function readTags(rec: Record<string, unknown>): TagsRead {
   if (raw === undefined) return { dropped: [] };
   if (raw === null || (Array.isArray(raw) && raw.length === 0)) return { sent: null, dropped: [] };
   const items: unknown[] = typeof raw === "string" ? raw.split(",") : Array.isArray(raw) ? raw : [raw];
-  const { kept, dropped } = screenTags(items);
+  const { kept, dropped } = screenTags(items, [rec["text"], rec["content"]].filter((t) => typeof t === "string").join("\n"));
   return kept.length === 0 ? { dropped: [...dropped] } : { sent: [...kept], dropped: [...dropped] };
 }
 
@@ -904,6 +925,8 @@ export class WriteNotes {
   readonly readAs: ReadAsField[] = [];
   /** Feeling words nothing placed on a core (word only, lower-case). */
   readonly unplaced: string[] = [];
+  /** The secret families the core took out of this write (`DepositResult.redacted`, `sideFamilies`). Names only. */
+  readonly removed = new Set<string>();
 
   drop(field: string, reason: string, sent?: unknown, note?: string): void {
     // Every drop says what to resend (review of #818): its own note, else its reason's.
@@ -936,7 +959,43 @@ export function shown(v: unknown): string {
       s = String(v);
     }
   }
+  s = redactSecrets(s);
   return s.length <= SENT_MAX_CHARS ? s : `${s.slice(0, SENT_MAX_CHARS - 1)}…`;
+}
+
+/**
+ * What the core's scan takes out of the words beside a memory's text: a feeling's,
+ * a trait's, a belief's, what would settle it, and the reason of a settle, a re-mark
+ * or a core decision. Each is redacted where it is written; this only reads the same words for their
+ * families, so the answer can say so. Fields no scan reaches are not here.
+ */
+export function sideFamilies(args: Record<string, unknown>, stored: boolean): string[] {
+  const words: string[] = [];
+  const take = (v: unknown): void => {
+    if (typeof v === "string") words.push(v);
+    else if (Array.isArray(v)) v.forEach(take);
+    else if (v !== null && typeof v === "object") Object.values(v).forEach(take);
+  };
+  // These ride on a memory that landed, and are written nowhere without one.
+  for (const key of [...(stored ? ["feelings", "traits", "belief", "settlesWhen"] : []), "feelingsNow"]) take(args[key]);
+  for (const key of ["settle", "remark", "core"]) {
+    for (const v of [args[key]].flat()) if (v !== null && typeof v === "object") take((v as Record<string, unknown>)["why"]);
+  }
+  return [...new Set(words.flatMap((w) => scanSecrets(w).findings.map((f) => f.family)))];
+}
+
+/**
+ * SAID WHEN THE FILTER TOOK SOMETHING OUT (2026-12-22): `removed`, one sentence
+ * naming the kind (`server-words.ts#removedLine`).
+ * `fromMemory`: what the core took out of the memory itself.
+ */
+export function removedOf(args: Record<string, unknown>, stored: boolean, gate: unknown, fromMemory: Iterable<string>): { removed?: string } {
+  const memory = [...fromMemory];
+  // The text itself refused after something was taken out: that is the whole news.
+  const refused = !stored && memory.length > 0;
+  const families = refused ? memory : [...new Set([...memory, ...sideFamilies(args, stored)])];
+  if (families.length === 0) return {};
+  return { removed: removedLine(families, stored ? "kept" : !refused ? "beside" : gate === "secret-in-name" ? "title" : "too-little") };
 }
 
 /** Places a feeling word by meaning (step 3), or null. Absent when there is no embedder. */
@@ -948,6 +1007,8 @@ export interface NormalizeContext {
   /** The store's zone: an instant sent as a date is read as its day there. */
   readonly zone?: string;
   readonly placeByMeaning?: MeaningPlacer | null;
+  /** Whether a memory is an open item (FL3's date leg leaves a revision of one alone). Absent: none is. */
+  readonly isOpen?: (id: string) => boolean;
 }
 
 // ── synonyms ────────────────────────────────────────────────────────────────
@@ -1235,6 +1296,7 @@ export async function normalizeMemoryFields(
 
   readEnum(rec, "saidBy", SAID_BY, SAID_BY_SYNONYMS, notes, { leaveUnknown: true });
   readEnum(rec, "status", STATUSES, STATUS_SYNONYMS, notes, { leaveUnknown: true });
+  readHoldsDate(rec, ctx, notes);
   readReminderFields(rec, ctx.today, notes, ctx.zone);
   // WHEN IT HAPPENED, in words too; one this cannot read is left for
   // `readWriteFacts`, which drops it and says so beside the memory (v12).
@@ -1289,6 +1351,41 @@ export async function normalizeMemoryFields(
  * happened); a synonym read; what cannot be read dropped and said. A repeat
  * beside a date that is not one day drops the repeat and keeps the date.
  */
+/**
+ * A RULE OR FACT THAT HOLDS UNTIL A DATE (FL3, 2026-12-16, switch
+ * `remember.HOLDS_UNTIL`): a `settlesWhen` on a memory not open, with no
+ * `eventDate` sent, that reads as a date not yet past (`holdsUntilDate`: the
+ * phrase whole or after until/till/through/by, words too) is sent on as the
+ * `eventDate` as well, and said (`readAs`), so the day it may stop holding
+ * comes back as a reminder (quiet unless `remind: "plain"`) through every
+ * door a sent date takes. Not for an open item (`unresolved` read as the
+ * cleaning reads it below, words too: the review of #1022, F1), a revision of
+ * one, followed as `carryThread` follows it (`openThreadOf`, F2: the thread is
+ * carried over, and its trigger stays a trigger), nor a `done` (F4). A date
+ * that is past, or beside a sent `eventDate`, is said and not used (F6).
+ */
+function readHoldsDate(rec: Record<string, unknown>, ctx: NormalizeContext, notes: WriteNotes): void {
+  if (!REMEMBER_TUNABLES.HOLDS_UNTIL || rec["status"] === "done") return;
+  const open = rec["unresolved"];
+  if (open === true || open === 1 || (typeof open === "string" && BOOLEAN_WORDS[wordForm(open)] === true)) return;
+  const phrase = rec["settlesWhen"];
+  if (typeof phrase !== "string" || phrase.trim() === "") return;
+  if (typeof rec["updates"] === "string" && ctx.isOpen?.(rec["updates"]) === true) return;
+  const day = holdsUntilDate(phrase, ctx.today, ctx.zone);
+  if (day === null) return;
+  if (rec["eventDate"] !== undefined) {
+    notes.read("settlesWhen", phrase, `what it holds until only: eventDate was sent, so ${day} sets no reminder`);
+    return;
+  }
+  const last = parseCalendarDate(day)?.last ?? null;
+  if (last === null || last < ctx.today) {
+    notes.read("settlesWhen", phrase, `what it holds until only: ${day} is past, so no reminder`);
+    return;
+  }
+  rec["eventDate"] = day;
+  notes.read("settlesWhen", phrase, `eventDate ${day}`);
+}
+
 function readReminderFields(rec: Record<string, unknown>, today: string, notes: WriteNotes, zone?: string): void {
   // `remind: true` is "say it on the day"; false, quiet.
   if (typeof rec["remind"] === "boolean") {
@@ -1360,11 +1457,11 @@ export function parseFeelingString(s: string): Record<string, unknown> | null {
  * purpose, so a feeling nobody weighed never makes a memory "strongly felt".
  */
 export const LEVEL_HINT =
-  'Every feeling here was kept at its ordinary strength. When one was more or less than ordinary, name its level: "self: moved (strong) — …" (faint, mild, strong, overwhelming).';
+  'Every feeling here was kept at its ordinary strength: none had a level. Give each one its level, ordinary included: "owner: nervous (mild) — …" (faint, mild, ordinary, strong, overwhelming).';
 
 /** MW1 review: what a feeling-now with no strength and no level hears — it changed nothing about the weight. */
 export const NOW_LEVEL_HINT =
-  'A feeling-now with no level keeps the memory as strongly held as it was. When it sits more or less strongly now, name a level: "<id>: calm (mild) — …" (faint, mild, strong, overwhelming).';
+  'A feeling-now with no level keeps the memory as strongly held as it was. Give it a level, ordinary included: "<id>: calm (mild) — …" (faint, mild, ordinary, strong, overwhelming).';
 
 /** A feeling sent with no strength and no level (`ordinary` said out loud is a level): the word's ordinary strength stands in, unweighed. */
 export function atOrdinary(f: Pick<FeelingInput, "strength" | "level">): boolean {
@@ -1769,7 +1866,7 @@ function readLevel(f: Record<string, unknown>, at: string, notes: WriteNotes): v
   if (f["level"] !== undefined && f["level"] !== null) {
     const lv = typeof f["level"] === "string" ? readLevelWord(f["level"]) : undefined;
     if (lv === undefined) {
-      notes.drop(`${at}.level`, "level-unknown", f["level"], "level is faint, mild, strong or overwhelming; the feeling was kept at its ordinary strength.");
+      notes.drop(`${at}.level`, "level-unknown", f["level"], "level is faint, mild, ordinary, strong or overwhelming; the feeling was kept at its ordinary strength.");
       delete f["level"];
     } else f["level"] = lv;
   } else delete f["level"];
@@ -2319,4 +2416,40 @@ export function readMemoriesList(sent: unknown): { list: unknown; readAs: Record
     return { list: [sent], readAs: said("a list of one", "(text)") };
   }
   return { list: sent, readAs: {} };
+}
+
+/**
+ * RELAYS POINT HOME (S2, 2026-12-20): `relayedFrom` on `remember` or a
+ * `session_end` entry names the memory this one relays — another session's,
+ * whose id the relayer was given. Read at the door: one that names no memory,
+ * or one this session wrote itself (that is a revision: `updates`), is dropped
+ * and said, and the memory is kept without it; never a refusal. The relayer is
+ * this session, so there is no field for it. Returns the id to link, or null.
+ */
+export function readRelayedFrom(rec: Record<string, unknown>, store: Pick<Store, "row" | "deniedIds">, session: string, notes: WriteNotes): string | null {
+  const sent = rec["relayedFrom"];
+  if (sent === undefined || sent === null) return null;
+  const id = typeof sent === "string" ? sent.trim() : "";
+  // A memory held for removal or removed is read as none: a relay never names it.
+  const denied = id.length > 0 && store.deniedIds().includes(id);
+  const row = id.length === 0 || denied ? undefined : store.row(id);
+  if (row === undefined || row.type !== "memory") {
+    notes.drop("relayedFrom", "relayed-from-unknown", sent, "relayedFrom is the id of the memory this relays; none has that id, so the memory was kept unlinked.");
+    return null;
+  }
+  if (row.origin_session !== null && row.origin_session === session) {
+    notes.drop("relayedFrom", "relayed-from-own", sent, "relayedFrom names another session's memory; this one is yours, so the memory was kept unlinked (to revise it, send updates).");
+    return null;
+  }
+  return id;
+}
+
+/**
+ * A relay that is not the same thing as what it names (S2, review of #1068):
+ * a correction or a later state. It keeps `relayedFrom` as where it came from,
+ * but is not linked "same as", and it is said beside the memory.
+ */
+export function relayDiffers(deposit: Pick<DepositResult, "relay">, sent: string | null, notes: WriteNotes): void {
+  if (sent === null || deposit.relay === undefined || deposit.relay.linked) return;
+  notes.drop("relayedFrom", "relayed-from-differs", sent, "Kept as where it came from, but not linked as the same: it differs from the memory it names. A correction or a later state is not a relay.");
 }

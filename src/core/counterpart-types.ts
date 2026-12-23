@@ -364,6 +364,14 @@ export interface CounterpartOptions extends Stance {
    */
   shares?: "on" | "off";
   /**
+   * "SAME AS" LINKS, as the host wants them (S2, 2026-12-20): `off` and the
+   * night's `links` phase does not run, and a relay (`relayedFrom`) keeps its
+   * provenance in meta but lays no link at birth and is read by the write's own
+   * checks as any write: no link row is ever written. Absent or `on`: linked.
+   * Hosted sets `off` unless `HOSTED_SAME_LINKS=1`.
+   */
+  sameLinks?: "on" | "off";
+  /**
    * At most this many morning shares offered a week — by the reflections dated
    * in the last 7 calendar days, in the store's zone
    * (`REFLECT_TUNABLES.SHARE_WEEK_DAYS`); past it, none is offered
@@ -567,7 +575,8 @@ export interface DepositFacts {
   /** The memory they were taken from, when any was. */
   readonly from: string | null;
   /** A plan status (`planned`, `proposed`, `asked`) the revised memory had and
-   *  this one did NOT carry, because the write closed it in words (2026-11-19,
+   *  this one did NOT carry, because the write closed it in words at a dated
+   *  memory or an open item (2026-11-19; W1, 2026-12-20,
    *  `counterpart-deposit.ts#carryFacts`). Absent otherwise. */
   readonly planDropped?: MemoryStatus;
 }
@@ -629,6 +638,12 @@ export interface DepositContext {
    * its words never correct a belief at once (`revision.ts`).
    */
   night?: boolean;
+  /**
+   * RELAYS POINT HOME (S2): the id of the memory this one relays, read and
+   * checked at the door (the MCP door's `readRelayedFrom`). The new memory carries it
+   * and its relayer (this session) in meta, and the two are linked "same as".
+   */
+  relayedFrom?: string;
 }
 
 /**
@@ -681,6 +696,9 @@ export interface DepositResult {
   readonly mint: MintResult | null;
   /** The battery's own name for its refusal, when the battery refused. */
   readonly gate: string | null;
+  /** The secret families the gate took out of this deposit (`encode/secrets.ts`),
+   *  accepted or refused. Names only, never a value. Absent when it took nothing. */
+  readonly redacted?: readonly string[];
   /** Span hashes this deposit took off the sweep's input pile. */
   readonly covers: readonly string[];
   /** Intake's own name for a malformed draft (`KIND_UNKNOWN`, `CONTENT_EMPTY`,
@@ -739,6 +757,16 @@ export interface DepositResult {
    * none qualified.
    */
   readonly slot?: Extract<SlotOutcome, { ok: true }>;
+  /**
+   * THE OLDER MEMORY THIS ONE RETOLD (C1, 2026-12-16): a near-copy, so the
+   * engine settled it `changed` under this one (actor `detector`, source
+   * `retell`), recorded on the trail and undoable by the session
+   * (`reconsolidation.ts#detectRetelling`). Absent when none qualified or the
+   * settle was refused.
+   */
+  readonly retold?: { readonly pair: string; readonly over: string; readonly title: string | null; readonly cosine: number };
+  /** A relay (`relayedFrom`, S2): linked "same as" to what it names, or not, and the rule (never memory text). */
+  readonly relay?: { readonly linked: boolean; readonly why: string };
   /**
    * What it is about, when the writer sent no mark and this revision took the
    * one of the memory it revises (2026-10-11, `Counterpart#carryAbout`).

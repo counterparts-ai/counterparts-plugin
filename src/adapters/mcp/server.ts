@@ -55,14 +55,15 @@
  * No body text, no question text, no note text ever reaches an event.
  */
 import { MCP_OVERSIZE_EVENT, MCP_PART_EVENT, MCP_RECALL_EVENT, MCP_WRITE_EVENT, boundedIds } from "../../core/counterpart.js";
-import { closeHints, mayCloseSubject, noteCloseHintsShown } from "../../core/close-hint.js";
+import { closeHints, holdsHints, HOLDS_HINT_SHOWN_EVENT, mayCloseSubject, mayEndHolds, noteCloseHintsShown } from "../../core/close-hint.js";
 import { SAME_DATED_HINT, SAME_DATED_SHOWN_EVENT, SAME_DATED_TUNABLES, dateHintNote, dateHints, noteDateHintShown } from "../../core/date-hint.js";
 import type { OpenItemHead } from "../../core/close-hint.js";
-import { CONTRADICTION_TUNABLES, HELD_HINT, NEIGHBOURS_HINT, SLOT_HINT, contentWords } from "../../core/reconsolidation.js";
-import type { Neighbour } from "../../core/reconsolidation.js";
+import { CONTRADICTION_TUNABLES, HELD_HINT, NEIGHBOURS_HINT, SLOT_HINT, RETELL_SOURCE, THEY_SAID, contentWords, retellSettleStands, retoldNote, theirsBehindNote, slotExempt, theySaid } from "../../core/reconsolidation.js";
+import type { AskFolders, Neighbour } from "../../core/reconsolidation.js";
 import { addDays, daySpan, localDate, todayIn } from "../../core/time.js";
 import { updatedDay } from "../../core/updated.js";
 import type { Recurrence } from "../../core/time.js";
+import { redactSecrets } from "../../core/encode/index.js";
 import type { Counterpart, DepositResult, SentFacts } from "../../core/counterpart.js";
 import { LAST_EXCHANGE_HANDLE, lastExchangeAnswer } from "../../core/handoff/last-exchange.js";
 import { HANDOFFS_HERE_HANDLE } from "../../core/handoff/index.js";
@@ -71,9 +72,10 @@ import type { Cue } from "../../core/counterpart-wake-shape.js";
 import { placeWords } from "../../core/handoff/last-here.js";
 import { loadGateState } from "../../core/recall/index.js";
 import type { SemanticSource } from "../../core/recall/index.js";
+import { headOf } from "../../core/recall/standing.js";
 import { AUTHOR_DIMENSIONS } from "../../core/remember/index.js";
-import { CACHE_SCHEMA_VERSION, CORE_ABOUT_MARKS, SCHEMA_VERSION, StoreError, paths, schemaAhead } from "../../core/store/index.js";
-import type { AboutMark, DreamRow, FeelingInput, TraitInput } from "../../core/store/index.js";
+import { CACHE_SCHEMA_VERSION, CORE_ABOUT_MARKS, PLAN_STATUSES, SCHEMA_VERSION, StoreError, paths, schemaAhead, statusOf } from "../../core/store/index.js";
+import type { AboutMark, DreamRow, FeelingInput, MemoryRow, TraitInput } from "../../core/store/index.js";
 import { isLocked } from "../../core/store/db.js";
 import type { Band, Kind } from "../../core/types.js";
 import { UNBOUND_SESSION, isKnownSession } from "../../core/types.js";
@@ -99,7 +101,7 @@ import { homedir } from "node:os";
 
 import { NONESSENTIAL_TRAFFIC_ENV, UPDATE_CHECK_ENV, UPDATE_OFF_KEY, askedOff, updateSwitch } from "../update-check.js";
 import type { UpdateSwitch } from "../update-check.js";
-import { CLAUDE_AI_HOST, CODEX_HOST, CODEX_HOST_NAME, CODE_TAB_ENTRYPOINT, DEFAULT_HOST, DESKTOP_HOST, DESKTOP_SCOPE, chatScopeOf, claudeCodeEnvMarker, hostOfClient, isChatHost, isPseudoScope, isReaderHost, NO_NIGHT_CHAIN_SEEN_KEY, readsText, runsNoNightChain, wordingFor } from "../hosts.js";
+import { CLAUDE_AI_HOST, CODEX_HOST, CODEX_HOST_NAME, CODE_TAB_ENTRYPOINT, DEFAULT_HOST, DESKTOP_HOST, DESKTOP_SCOPE, chatScopeOf, claudeCodeEnvMarker, hostOfClient, isChatHost, isPseudoScope, isReaderHost, NO_NIGHT_CHAIN_SEEN_KEY, readsText, remoteHostOf, runsNoNightChain, wordingFor } from "../hosts.js";
 import { READER_FEELINGS_META_KEY, READER_SAID_BY_META_KEY, READER_US_META_KEY, isCounterpartIdentityRow, readerLabel, writesReaderSelf, writesReaderUs } from "../../core/reader-note.js";
 import type { ReaderSelf } from "../../core/reader-note.js";
 import { PLUGIN_ROOT_ENV, recordedForThisCopy } from "../plugin.js";
@@ -108,11 +110,17 @@ import { sidebarBeside, versionCore } from "../host-wiring.js";
 import { coreNewer, newerStoreRemedy } from "../update-words.js";
 import type { NewerStoreInput } from "../update-words.js";
 import {
+  FROM_ONBOARDING,
+  MEET_SAME_ANSWER_WINDOW_MS,
   MEET_STEPS,
   MEET_NO_ANSWER,
   STYLE_CHOICES,
   addressMemory,
+  answerIds,
   answerText,
+  meetAlreadyKept,
+  nameAnswerText,
+  sameAnswerKept,
   finishText,
   isAnswerStep,
   meetState,
@@ -132,12 +140,12 @@ import {
 import type { AnswerStep, MeetStep, RetiredAnswerStep, StyleChoice } from "../../core/onboarding.js";
 import type { RefusalPlace } from "../hosts.js";
 import { TUNABLES as ADAPTER_TUNABLES } from "../config.js";
-import type { AdapterConfig } from "../config.js";
+import type { AdapterConfig, WriterTier } from "../config.js";
 import { Lifecycle, plainContextLine } from "../lifecycle.js";
 import type { SessionInput } from "../lifecycle.js";
 import { ONE_TAG_LINE, tagLead } from "../store-id.js";
-import { NOTHING_CLOSED, memoryClosedTo } from "../../core/dream/slices.js";
-import { projectFolders } from "../../core/self/work.js";
+import { NOTHING_CLOSED, memoryClosedTo, memoryFolder } from "../../core/dream/slices.js";
+import { projectFolder, projectFolders } from "../../core/self/work.js";
 import { mayBeDoneOf } from "../../core/open-close.js";
 import { NIGHT_CHILD_ENV, NIGHT_RUN_ENV, WORKER_RUNNER_PATH } from "../spawn.js";
 import type { Spawner } from "../spawn.js";
@@ -221,6 +229,14 @@ import { AliasMap, TOOL_RESULT_CEILING, clipWire, lineOf, noteLookups, readIndex
 import type { FitIndex, FitMechanism } from "../../core/fit/index.js";
 
 /** Recall's keys a night run's short ids may stand in (2026-10-23). */
+/**
+ * THE NIGHT'S PHASES A NAMELESS CALL ON THE REMOTE DOOR FILES UNDER TODAY'S CLAIM (`nightClaimSession`): the run's
+ * own, and the answers to the night line (decline, setting). Not `undo` (the owner's, any day) or `tags` (Claude
+ * Code's tagging child's).
+ */
+const NIGHT_CLAIM_DREAM_PHASES: ReadonlySet<string> = new Set(["launch", "begin", "part", "propose", "journal", "writer", "decline", "setting"]);
+const NIGHT_CLAIM_REFLECT_PHASES: ReadonlySet<string> = new Set(["launch", "begin", "part", "finish", "settle", "told", "close", "reopen", "join"]);
+
 const RECALL_ID_KEYS: ReadonlySet<string> = new Set(["ids", "handle"]);
 
 /** How many items the `still open` handle gives a page (2026-10-25). CAL. */
@@ -276,6 +292,7 @@ import type { PageWriterMode } from "../../core/self/index.js";
 import { canonicalToolName, toolDefinitions, toolSpec } from "./tools.js";
 import { CHECK_LOG_LINE, transcriptsAsk, transcriptsRecall, withTranscripts } from "./transcripts.js";
 import type { TranscriptsOption } from "./transcripts.js";
+import { smallHint, withWriterTier } from "./writer-tier.js";
 import { MANUAL_HANDLE, MANUAL_PATH, findSection, installedManual, manualAsk, manualIndexText } from "./manual.js";
 import { DELETED_HANDLE, heldList, heldWakeLine, holdForRemoval, releaseHold, removalRefusal } from "../../core/removal-hold.js";
 import { mentionCount, mentionPlaces, mentionWords, undoMentionWords } from "../../core/self/mentions.js";
@@ -301,9 +318,11 @@ import {
   cacheAheadRefusal,
   uninstallRouteWords,
   memoryHomeWords,
+  RECALL_MODE_DEFAULTED,
   RECALL_MODE_WORDS,
   STILL_DATED_HINT,
   MAY_CLOSE_HINT,
+  MAY_NO_LONGER_HOLD_HINT,
   mayCloseAskedNote,
   ANSWERS_HINT,
   STILL_DATED_SHOWN,
@@ -313,7 +332,9 @@ import {
   SHOWN_BEFORE_NOTE,
   deletedNote,
   claudeAiNightLine,
+  withoutNightSession,
   NO_CHAIN_NIGHT_LINE,
+  CHAT_FEELINGS_LINE,
 } from "./server-words.js";
 import { resolveScope, SEEN_SESSIONS, EVENT_RING } from "./server-options.js";
 import type {
@@ -328,7 +349,10 @@ import {
   readDimensions,
   readWriteFacts,
   doneDateAsOccurred,
+  readRelayedFrom,
   readTags,
+  relayDiffers,
+  removedOf,
   reminderEcho,
   quietedEcho,
   saidByUnread,
@@ -338,6 +362,7 @@ import {
   factsEcho,
   tagsEcho,
   threadOf,
+  holdsEcho,
   addressBlocked,
   resolvedIdOf,
 } from "./server-args.js";
@@ -385,6 +410,7 @@ export {
   NO_DESKTOP_SESSION,
   desktopWriteUpAsk,
   dreamHow,
+  RECALL_MODE_DEFAULTED,
   RECALL_MODE_WORDS,
 } from "./server-words.js";
 export { hostScope, resolveScope, SEEN_SESSIONS } from "./server-options.js";
@@ -444,6 +470,8 @@ export class McpServer {
   private onceField: string | null = null;
   /** This call carried a connection id the door doesn't know (GW1 review: after a deploy): no night line, no claim. */
   private callUnknownConnection = false;
+  /** This call's AI as the door knows it for sure (GAUNTLET-R1, `McpCallContext.host`); set for one `handle`. */
+  private callHost: string | undefined = undefined;
   /** The claude.ai trial's canary, said in `instructions` only (`McpServerOptions.canary`). */
   private readonly canary: string | undefined;
 
@@ -452,6 +480,8 @@ export class McpServer {
   private readonly scopesFile: string | null;
   /** P8 lane S: the entry point's transcript wiring (Claude Code launches only); null: none. */
   private readonly transcripts: TranscriptsOption | null;
+  /** The writer tier the install declared (P2, `writer-tier.ts`); `standard` when none. */
+  private readonly writerTier: WriterTier;
   private readonly scopeCommandCtx: ScopeCommandContext | undefined;
   private readonly install: InstallRoute;
   private readonly sessionTtlMs: number;
@@ -493,7 +523,7 @@ export class McpServer {
    * enough; it is cleared when the call ends.
    */
   private callSession: string | null = null;
-  private callBoundBy: "named" | "most-recent" | null = null;
+  private callBoundBy: "named" | "most-recent" | "night-claim" | null = null;
   private callRefusal: { reason: string; detail: string } | null = null;
   /**
    * DESKTOP'S CODE TAB, SERVED AS ITSELF (2026-10-01). Measured: a Code-tab
@@ -531,6 +561,7 @@ export class McpServer {
     this.resultCeilingChars = opts.resultCeilingChars ?? TOOL_RESULT_CEILING.CHARS;
     this.host = opts.host ?? DEFAULT_HOST;
     this.transcripts = opts.transcripts ?? null;
+    this.writerTier = opts.writerTier === "small" ? "small" : "standard";
     this.lifecycleOpts = opts.lifecycle ?? {};
     this.wakeNotice = opts.wakeNotice;
     this.removalOpts = opts.removal ?? {};
@@ -687,15 +718,29 @@ export class McpServer {
    * One request in, one response out — or `null` for a notification, which is
    * answered with nothing at all.
    */
-  async handle(request: Request, context: { readonly client?: string | null; readonly unknownConnection?: boolean } = {}): Promise<Response | null> {
+  async handle(request: Request, context: { readonly client?: string | null; readonly unknownConnection?: boolean; readonly host?: string } = {}): Promise<Response | null> {
     this.callClient = context.client;
     this.callUnknownConnection = context.unknownConnection === true;
+    this.callHost = typeof context.host === "string" && context.host.length > 0 ? context.host : undefined;
     try {
       return await this.handleRequest(request);
     } finally {
       this.callClient = undefined;
       this.callUnknownConnection = false;
+      this.callHost = undefined;
     }
+  }
+
+  /**
+   * THE HOST WAKE NAMES (GAUNTLET-R1, 2026-12-19): this server's host, except on the remote door, where one
+   * `claude-ai` server serves every AI on the account: there, the AI this call came from (`hosts.ts#remoteHostOf`).
+   * The door's word first (the sign-in's client), then this call's own connection's client name; never
+   * `clientName`, which is whoever initialized last (`resultOnce` keeps the same rule).
+   */
+  private wokenHost(): string {
+    if (this.host !== CLAUDE_AI_HOST) return this.host;
+    if (this.callHost !== undefined) return this.callHost;
+    return (this.callUnknownConnection ? null : remoteHostOf(this.callClient)) ?? this.host;
   }
 
   private async handleRequest(request: Request): Promise<Response | null> {
@@ -769,7 +814,10 @@ export class McpServer {
         return id === undefined ? null : success(id, {});
       case "tools/list": {
         if (id === undefined) return null;
-        const tools = toolDefinitions(this.host, this.transcriptsOffered() ? withTranscripts : undefined);
+        // THE WRITER TIER (P2): composed after transcripts; the identity unless this
+        // server is `small` AND serves Claude Code or Codex (`writer-tier.ts`).
+        const tier = withWriterTier(this.writerTier, this.host);
+        const tools = toolDefinitions(this.host, this.transcriptsOffered() ? (spec) => tier(withTranscripts(spec)) : tier);
         this.emit("mcp.tools.list", undefined, { tools: tools.length });
         return success(id, { tools });
       }
@@ -866,7 +914,7 @@ export class McpServer {
     this.callObserver = place === null ? null : place === "observer";
     if (this.callAs !== null) this.emit("mcp.session.served", this.callAs.session, { tool: name, host: DEFAULT_HOST });
     const desktopCall = this.desktop && this.callAs === null && name !== "wake" && !this.observer && place !== "off";
-    if (desktopCall) this.bindDesktopCall(args);
+    if (desktopCall) this.bindDesktopCall(args, name);
     let result: ToolResult | null = null;
     try {
       try {
@@ -880,7 +928,8 @@ export class McpServer {
       // THE NET LAST (2026-10-02): after the Desktop extras, which rebuild the
       // result, so nothing leaves past it; a part's row after the net. The
       // update notice before the net, so the net measures what leaves.
-      const served = desktopCall ? this.afterDesktopCall(name, result as ToolResult) : (result as ToolResult);
+      const bound = desktopCall ? this.afterDesktopCall(name, result as ToolResult) : (result as ToolResult);
+      const served = this.withoutNightSessionWords(name, bound);
       const out = this.withinCeiling(name, args, this.withUpdateNotice(name, served));
       this.writePart(out);
       return this.sendOnce(out);
@@ -938,7 +987,7 @@ export class McpServer {
    * `wake`; the ones that do not (`remember`, `recall`, `status`, …) run unbound, as
    * they always could. Reads only.
    */
-  private bindDesktopCall(args: Record<string, unknown>): void {
+  private bindDesktopCall(args: Record<string, unknown>, tool?: string): void {
     const now = this.nowFn();
     const claimed = args["session"];
     if (typeof claimed === "string" && claimed.length > 0) {
@@ -947,7 +996,7 @@ export class McpServer {
       if (this.host !== DESKTOP_HOST && (record === null || hostOf(record) !== this.host)) {
         this.callRefusal = {
           reason: "session-unknown",
-          detail: `No ${chatWordsFor(this.host).label} session by that id is recorded. Use the id \`wake\` returned for this conversation, exactly, or call \`wake\` to start one.`,
+          detail: `No ${chatWordsFor(this.host).sessionWords} by that id is recorded. Use the id \`wake\` returned for this conversation, exactly, or call \`wake\` to start one.`,
         };
         return;
       }
@@ -985,6 +1034,12 @@ export class McpServer {
       this.callBoundBy = "named";
       return;
     }
+    const night = tool === undefined ? null : this.nightClaimSession(tool, args, now);
+    if (night !== null) {
+      this.callSession = night;
+      this.callBoundBy = "night-claim";
+      return;
+    }
     const latest = latestLiveSession(this.registryDir, this.host, now, this.sessionTtlMs);
     if (latest === null) {
       this.callRefusal = {
@@ -995,6 +1050,69 @@ export class McpServer {
     }
     this.callSession = latest.sessionId;
     this.callBoundBy = "most-recent";
+  }
+
+  /**
+   * THE NIGHT'S TOOLS' WORDS ON THE REMOTE DOOR NAME NO SESSION ID (GAUNTLET-R4): dream, reflect and self_page
+   * answer without it (`server-words.ts#withoutNightSession`), since a night call there needs none
+   * (`nightClaimSession`). Every other host and tool, unchanged.
+   */
+  private withoutNightSessionWords(name: string, result: ToolResult): ToolResult {
+    if (this.host !== CLAUDE_AI_HOST || (name !== "dream" && name !== "reflect" && name !== "self_page")) return result;
+    const session = this.session;
+    if (session === null) return result;
+    // ONLY WHERE A NAMELESS CALL WOULD COME BACK HERE (review of #1062): bound by today's claim, or the session that
+    // holds it (not declined). Any other session's words keep its id: its next nameless call would file elsewhere.
+    if (this.callBoundBy !== "night-claim") {
+      try {
+        const row = this.counterpart.store.dreamAsk(this.counterpart.store.today());
+        if (row === undefined || row.state === "declined" || row.session !== session) return result;
+      } catch {
+        return result;
+      }
+    }
+    const payload = withoutNightSession(result.structuredContent, session);
+    if (JSON.stringify(payload) === JSON.stringify(result.structuredContent)) return result;
+    return this.result(payload, result.isError === true);
+  }
+
+  /**
+   * THE NIGHT'S CALLS NEED NO SESSION ON THE REMOTE DOOR (GAUNTLET-R4, 2026-12-20). ChatGPT read the session id the
+   * night's words spelled on every call as "access secrets", and showed a card for each. A night call that names no
+   * session — the dream's and the reflection's phases, and day's end's page write (one with its `summary`) while this
+   * day's night holds the page writer's claim — goes with the session that HOLDS TODAY'S NIGHT: the `dream_asks` row the first chat's wake
+   * claimed (`claudeAiNight` → `Dreams#claimOffer`) and its launch wrote again (`Dreams#launched`). Of two chats open,
+   * the claim names the one told to run the night, never merely the newer one, which is what the most-recent
+   * fallback would pick (and did: HN1's review of #740). The claim must be this host's and live, as a named id must;
+   * otherwise the call falls through to the most-recent fallback, unchanged. The remote door only (`CLAUDE_AI_HOST`):
+   * Desktop's chats name their session as before. Null when it does not apply. Reads only; never throws.
+   */
+  private nightClaimSession(tool: string, args: Record<string, unknown>, now: number): string | null {
+    if (this.host !== CLAUDE_AI_HOST) return null;
+    const phase = args["phase"];
+    const night =
+      (tool === "dream" && typeof phase === "string" && NIGHT_CLAIM_DREAM_PHASES.has(phase)) ||
+      (tool === "reflect" && typeof phase === "string" && NIGHT_CLAIM_REFLECT_PHASES.has(phase)) ||
+      // A page write is the night's only with day's end's summary (review of #1062, #271's D(a)): an owner-directed
+      // edit, with none, stays the session's own and never settles the night.
+      (tool === "self_page" && typeof args["summary"] === "string");
+    if (!night) return null;
+    try {
+      const store = this.counterpart.store;
+      const row = store.dreamAsk(store.today());
+      // A DECLINED DAY holds no night (review of #1062): `launched` leaves it as it is, so it names nobody's run.
+      if (row === undefined || row.state === "declined") return null;
+      const claimed = row.session ?? null;
+      if (claimed === null || !isSessionId(claimed)) return null;
+      const record = readSession(this.registryDir, claimed);
+      if (record === null || hostOf(record) !== this.host || !isLive(record, now, this.sessionTtlMs)) return null;
+      // The page is the night's only while day's end holds its claim for that session; any other page write is
+      // the chat's own amendment, bound as before (review of #271).
+      if (tool === "self_page" && this.counterpart.nightClaimFor(claimed) === null) return null;
+      return claimed;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1064,7 +1182,7 @@ export class McpServer {
       {
         ...result.structuredContent,
         sessionRefused: why.reason,
-        sessionNote: `${why.detail} So this call ran with no session, under ${chatWordsFor(this.host).label}'s place (${chatWordsFor(this.host).place}).`,
+        sessionNote: `${why.detail} So this call ran with no session, under ${chatWordsFor(this.host).placeWords}.`,
       },
       result.isError === true,
     );
@@ -1648,7 +1766,7 @@ export class McpServer {
         // used to drop `""` as though it had not been given, so the console
         // cleared a note and this tool silently kept it — the same two words
         // meaning different things depending on which door you used.
-        ...(typeof args["note"] === "string" ? { note: args["note"] } : {}),
+        ...(typeof args["note"] === "string" ? { note: redactSecrets(args["note"]) } : {}),
       });
     const next = apply(read?.registry ?? null);
     try {
@@ -1829,11 +1947,52 @@ export class McpServer {
       }
       default: {
         // An answer: name, week, work, origin, saturday, or the retired `love` (a bare one was answered above).
-        const text = step === "name" ? `They like to be called ${answer}.` : answer;
+        // ONE ANSWER, ONE MEMORY (TRY8): an answer a memory kept moments ago already says keeps nothing new.
+        if (step !== "name") {
+          const already = this.keptJustNow(answer);
+          if (already !== null) {
+            recordAnswer(store, step as AnswerStep | RetiredAnswerStep, already);
+            this.emit("mcp.meet.step", undefined, { step, stored: 0 });
+            const next = meetAlreadyKept(step, already, store.row(already)?.body ?? "");
+            return { content: [{ type: "text", text: next }], structuredContent: { recorded: step, ...onboardingView(store), stored: 0, already, next } };
+          }
+        }
+        // THE NAME AS THE NAME (TRY8): "Their name is Sam." is kept as "They like to be called Sam."
+        const text = step === "name" ? nameAnswerText(answer) : answer;
         const ids = await this.meetWrite([answerText(text)]);
         if (ids[0] !== undefined) recordAnswer(store, step as AnswerStep | RetiredAnswerStep, ids[0]);
         return done({ stored: ids.length, ...(ids[0] === undefined ? {} : { id: ids[0] }) });
       }
+    }
+  }
+
+  /**
+   * THE MEMORY THAT ALREADY HOLDS THIS ANSWER (TRY8, `onboarding.ts#sameAnswerKept`): among the live memories kept
+   * in the last `MEET_SAME_ANSWER_WINDOW_MS` on the store's clock (`created_at` is that clock's), about the owner or
+   * unmarked, current (`headOf`: not replaced or settled over), never a starter note, a meeting answer (marked, or
+   * recorded as a step's), or one held for removal. Null when none says it, and on any
+   * error (an answer kept twice beats one lost).
+   */
+  private keptJustNow(answer: string): string | null {
+    try {
+      const store = this.counterpart.store;
+      const since = store.now() - MEET_SAME_ANSWER_WINDOW_MS;
+      // `learned_on` is the store's own day: thirty minutes reach back at most into yesterday.
+      const from = addDays(store.today(), -1);
+      // A memory already some step's answer is never a second step's (review of #1036).
+      const taken = new Set(Object.values(answerIds(store)));
+      const recent: { id: string; body: string }[] = [];
+      for (const id of store.list({ type: "memory", archived: false, notSource: "told", learnedOnFrom: from })) {
+        const row = store.row(id);
+        // Not current: replaced, or settled over by a newer memory (`updates`, a settle) — the newer one says it now.
+        if (taken.has(id) || headOf(store, id) !== null) continue;
+        if (row === undefined || row.superseded_by !== null || row.created_at === null || row.created_at < since) continue;
+        if ((row.about !== null && row.about !== undefined && row.about !== "owner") || row.body.includes(FROM_ONBOARDING) || store.isHeld(id)) continue;
+        recent.push({ id, body: row.body });
+      }
+      return sameAnswerKept(answer, recent);
+    } catch {
+      return null;
     }
   }
 
@@ -1933,7 +2092,7 @@ export class McpServer {
       readNoneWords(clean);
     }
     const done = await this.rememberRouted(clean, notes);
-    const out = this.withWriteNotes(done, notes);
+    const out = this.withRemoved(this.withWriteNotes(done, notes), clean, notes);
     this.noteWrite("remember", out, [notes]);
     return out;
   }
@@ -2138,6 +2297,8 @@ export class McpServer {
     // A READER HOST'S WRITE (CX2): its host, and `me` kept as its own note.
     const reader = this.readerDeposit(about.mark, draft["kind"], model, feelings.inputs, facts.sent);
     const ended = noneEndsOf(args, (id) => this.counterpart.store.row(id), (id) => this.counterpart["reminderHolder"](id));
+    // RELAYS POINT HOME (S2): the original this relays, checked; a bad one is dropped and said.
+    const relayedFrom = readRelayedFrom(args, this.counterpart.store, session, notes);
     let deposit: DepositResult;
     try {
       deposit = await this.counterpart.submitJot(draft, {
@@ -2158,6 +2319,7 @@ export class McpServer {
         ...(model === undefined ? {} : { model }),
         ...(reader.host === undefined ? {} : { host: reader.host }),
         ...(reader.readerSelf === undefined ? {} : { readerSelf: reader.readerSelf }),
+        ...(relayedFrom === null ? {} : { relayedFrom }),
       });
     } catch (err) {
       // SAID AS A TOOL'S ANSWER (2026-11-01), as `session_end` says one entry's,
@@ -2166,6 +2328,8 @@ export class McpServer {
       // guard's trip into its own refusal.
       return this.refuse("remember", "threw", { detail: threwDetail(err) });
     }
+    relayDiffers(deposit, relayedFrom, notes);
+    for (const family of deposit.redacted ?? []) notes.removed.add(family);
     const neighbours = this.neighboursOf(deposit, [], CONTRADICTION_TUNABLES.NEIGHBOURS, session);
     this.markSeen([...neighbours.map((n) => n.id), ...(deposit.slot === undefined ? [] : [deposit.slot.over])]);
     const feltNow = nowArg === undefined ? null : this.feelingsNowOutcome(nowArg as unknown[]);
@@ -2196,13 +2360,15 @@ export class McpServer {
       ...tagsEcho(deposit, tags),
       ...this.settledOf(deposit, args["how"] !== undefined),
       ...threadOf(deposit),
+      ...holdsEcho(this.counterpart.store, deposit),
       ...ownPlumbingEcho(deposit),
       // IN THE PAYLOAD, so it rides in `structuredContent` — which is what
       // Claude Code hands the model (the #282 lesson, f387f55).
-      ...(neighbours.length === 0 ? {} : { neighbours, neighboursHint: NEIGHBOURS_HINT }),
+      ...(neighbours.length === 0 ? {} : { neighbours, neighboursHint: this.settleHint(NEIGHBOURS_HINT) }),
       ...this.slotOf(deposit),
+      ...this.retoldOf(deposit),
       ...this.stillDatedNear(deposit, dated, facts.sent.status, [], session),
-      ...this.mayCloseOf(deposit, { title: args["title"], text, status: facts.sent.status }, []),
+      ...this.mayCloseOf(deposit, { title: args["title"], text, status: facts.sent.status }, neighbours.filter((n) => n.openAsk !== undefined).map((n) => n.id)),
       ...this.answersReminder(deposit, facts.sent, neighbours),
       ...(settle === null ? {} : { settle }),
       ...(feltNow === null ? {} : { feelingsNow: feltNow }),
@@ -2586,6 +2752,7 @@ export class McpServer {
   /** One settle through the core, as the result carries it. Never throws. */
   private settleOutcome(arg: Record<string, unknown>): Record<string, unknown> {
     const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined);
+    if (arg["undo"] === true) return this.settleUndo(arg);
     try {
       const pair = str(arg["pair"]);
       const holds = str(arg["holds"]);
@@ -2608,13 +2775,54 @@ export class McpServer {
   }
 
   /**
+   * `settle {pair, undo: true}` (C1, 2026-12-16): the session's own undo, for
+   * a settle the ENGINE made because a write retold an older memory
+   * (`retellSettleStands`): the fade is divided back out and the pair is
+   * withdrawn, on the trail as the session's. Any other settle — the owner's,
+   * a writer's, a dream's — stays where it is and the answer says whose it
+   * is. The pair by its id, or by the two memories. Never throws.
+   */
+  private settleUndo(arg: Record<string, unknown>): Record<string, unknown> {
+    const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined);
+    try {
+      const store = this.counterpart.store;
+      const holds = str(arg["holds"]);
+      const over = str(arg["over"]);
+      const pairId = str(arg["pair"]) ?? (holds !== undefined && over !== undefined ? store.contradictionBetween(holds, over)?.id : undefined);
+      if (pairId === undefined) return { ok: false, undo: true, reason: "pair-required", detail: "Name the pair to undo: settle {pair: <its ctr_ id>, undo: true}." };
+      const pair = store.contradiction(pairId);
+      if (pair === undefined) return { ok: false, undo: true, reason: "pair-unknown", detail: `There is no contradiction ${pairId}.` };
+      if (pair.source === RETELL_SOURCE && pair.state !== "settled") {
+        return { ok: false, undo: true, reason: "already-undone", detail: `${pair.id} was already undone: the two stand as separate memories.` };
+      }
+      if (!retellSettleStands(store, pair.id)) {
+        return {
+          ok: false,
+          undo: true,
+          reason: "not-engine-settled",
+          detail: `${pair.id} was not settled by the engine as a near-copy, so it was not undone: only those can be undone from a conversation. Undoing any other settle is the owner's.`,
+        };
+      }
+      const out = this.counterpart.undoContradiction({
+        pair: pair.id,
+        actor: "session",
+        actorId: this.session ?? null,
+        why: typeof arg["why"] === "string" && arg["why"].trim().length > 0 ? arg["why"] : "not a retelling: two different things",
+      });
+      return { ...out, undo: true };
+    } catch (err) {
+      return { ok: false, undo: true, reason: "threw", detail: String((err as Error).message ?? err) };
+    }
+  }
+
+  /**
    * WHAT THE `updates` DID (2026-09-29): on an ordinary memory, how it was
    * settled or why it was not; on a belief, a core memory, a current-state
    * fact, an entity or a protected memory, when the writer SENT a `how`, that
    * it was not applied and which path ran instead. Nothing when nothing was
-   * declared.
+   * declared. `noSettle`: a writer that can't settle isn't asked to.
    */
-  private settledOf(deposit: DepositResult, sentHow: boolean): Record<string, unknown> {
+  private settledOf(deposit: DepositResult, sentHow: boolean, noSettle = false): Record<string, unknown> {
     // HELD (2026-10-09, the update guard): the memory named in `updates`
     // looked unrelated, so nothing was settled or linked. Its own words come
     // back with the ask the neighbours carry, and the two ids to settle with.
@@ -2630,7 +2838,7 @@ export class McpServer {
           over: h.over,
           ...(h.title === null ? {} : { title: h.title }),
           ...(h.text === null ? {} : { text: h.text }),
-          detail: HELD_HINT,
+          detail: this.settleHint(HELD_HINT),
         },
       };
     }
@@ -2649,6 +2857,7 @@ export class McpServer {
           ...(o.archived === null ? {} : { archived: o.archived }),
           ...(o.closed.length === 0 ? {} : { closedFlags: o.closed }),
           ...(o.note === undefined ? {} : { note: o.note }),
+          ...(noSettle || o.over === null ? {} : this.theirsBehind(deposit, o.how, o.over)),
         },
       };
     }
@@ -2682,6 +2891,31 @@ export class McpServer {
   }
 
   /**
+   * THE PERSON'S WORDS, NOW BEHIND SOMETHING NOT SAID TO BE THEIRS (2026-12-22;
+   * a line, not a gate): the write that did it is told: a plain one with the way back, any other to check with them.
+   * A label only copied from the old memory (`facts.inherited`) says nothing
+   * about who said the new words, so it is told too. Not when a `done`
+   * memory settles over an ask, a plan or a proposal: they asked, and it is
+   * finished. A standing rule stays told: a writer often marks its own guess `done`.
+   */
+  private theirsBehind(deposit: DepositResult, how: string, over: string): { theirs?: string } {
+    if ((how !== "changed" && how !== "corrected") || deposit.memoryId === null) return {};
+    const store = this.counterpart.store;
+    const holds = deposit.memoryId;
+    const [now, was] = [store.row(holds), store.row(over)];
+    if (now === undefined || was === undefined || theySaid(was) === null) return {};
+    const plan = statusOf(was.status);
+    if (now.status === "done" && plan !== null && PLAN_STATUSES.includes(plan)) return {};
+    if (theySaid(now) !== null && deposit.facts?.inherited.includes("saidBy") !== true) return {};
+    // Already behind a newer one of theirs: not their current words.
+    const behind = store.contradictionsOf([over]).get(over) ?? [];
+    if (behind.some((p) => p.state === "settled" && p.over === over && p.holds !== null && p.holds !== holds && theySaid(store.row(p.holds)) !== null)) return {};
+    // Turning it round brings back neither a date nor a closed item, and the guard refuses it for a reading or the world.
+    const back = how === "changed" && deposit.reminder === undefined && deposit.thread?.closed !== true && (!slotExempt(now) || slotExempt(was));
+    return { theirs: theirsBehindNote(back, over, holds) };
+  }
+
+  /**
    * THE NEAREST FEW EXISTING MEMORIES of one just stored (2026-09-29), when
    * any clear the similarity bar — minus the one it updates. Ids, titles and
    * a short excerpt; empty when nothing is close or nothing was stored.
@@ -2691,14 +2925,51 @@ export class McpServer {
     siblings: readonly string[] = [],
     room: number = CONTRADICTION_TUNABLES.NEIGHBOURS,
     session: string | null = null,
+    openAsk: boolean | "elsewhere" = true,
   ): readonly Neighbour[] {
-    if (!deposit.deposited || deposit.memoryId === null || room <= 0) return [];
+    if (!deposit.deposited || deposit.memoryId === null) return [];
+    // AN ASK FROM ANOTHER FOLDER KEEPS ITS SLOT (W2, 2026-12-20): a long
+    // dump spends `NEIGHBOURS_PER_CALL` on its first entries, and an answer
+    // late in it would lose the one line its own ask can't give it.
+    if (room <= 0 && openAsk === false) return [];
     // Not the memory it updates, and not a sibling written by the same call
     // (review of #284, M1): those are this writer's own words, not existing ones.
     // A held one (2026-10-09) is already shown whole, beside its own ask, and
     // a slot the detector proposed (2026-10-11) beside its own.
-    const exclude = [deposit.revision?.targetId, deposit.mint?.updates, deposit.held?.over, deposit.slot?.over, ...siblings].filter((x): x is string => typeof x === "string");
-    return this.counterpart.writeNeighbours(deposit.memoryId, { exclude, session }).slice(0, room);
+    // A retelling the engine settled (C1) is settled already: not asked about again.
+    const exclude = [deposit.revision?.targetId, deposit.mint?.updates, deposit.held?.over, deposit.slot?.over, deposit.retold?.over, ...siblings].filter((x): x is string => typeof x === "string");
+    const askFolders = openAsk === false ? undefined : this.askFolders(openAsk === "elsewhere");
+    const near = this.counterpart.writeNeighbours(deposit.memoryId, { exclude, session, ...(openAsk === false ? { openAsk: false } : {}), ...(askFolders === undefined ? {} : { askFolders }) });
+    if (room <= 0) return near.slice(0, 1).filter((n) => n.openAsk !== undefined);
+    return near.slice(0, room);
+  }
+
+  /**
+   * THE FOLDER RULES FOR A WRITE'S OPEN ASK (W2, 2026-12-20). The save-time
+   * neighbours read every folder, and AS1's line rode on them unfenced; now
+   * the one flagged ask obeys the folder setting as `mayCloseOf` does
+   * (`memoryClosedTo`: off, paused or observer never pushes a title into
+   * another folder's result), and one from outside this folder's project
+   * carries its folder. `elsewhereOnly`: `session_end`, whose own ask lists
+   * this session's open items. No folder here: nothing is elsewhere.
+   */
+  private askFolders(elsewhereOnly: boolean, scope: string | null = this.scope): AskFolders {
+    const store = this.counterpart.store;
+    const on = this.folderOn();
+    const here = (scope ?? "").trim();
+    let projects: ReadonlySet<string> | null = null;
+    const ours = (): ReadonlySet<string> => (projects ??= new Set(projectFolders(store, here, this.counterpart.self.tunables.PROJECTS_TRAVEL, on).map(projectFolder)));
+    return {
+      ...(on === undefined ? {} : { closed: (row: MemoryRow) => memoryClosedTo(store, row, on, here === "" ? undefined : here) }),
+      elsewhere: (row: MemoryRow) => {
+        if (here === "") return null;
+        const folder = memoryFolder(store, row);
+        if (folder === null || folder.trim() === "") return null;
+        const f = projectFolder(folder);
+        return ours().has(f) ? null : f;
+      },
+      ...(elsewhereOnly ? { elsewhereOnly: true } : {}),
+    };
   }
 
   /**
@@ -2794,7 +3065,9 @@ export class McpServer {
     if (!deposit.deposited || deposit.memoryId === null) return {};
     const started = performance.now();
     // Nearly every write names nothing done: no store read at all for it.
-    if (!mayCloseSubject(sent.title, sent.text)) return {};
+    const closes = mayCloseSubject(sent.title, sent.text);
+    const ends = mayEndHolds(sent.title, sent.text);
+    if (!closes && !ends) return {};
     const sentStatus = sent.status;
     const row = this.counterpart.store.row(deposit.memoryId);
     if (row === undefined) return {};
@@ -2811,30 +3084,43 @@ export class McpServer {
     const store = this.counterpart.store;
     const here = (this.scope ?? "").trim();
     const projects = new Set(here === "" ? [] : projectFolders(store, here, t.PROJECTS_TRAVEL, on));
-    const hints = closeHints(
-      this.counterpart.store,
-      {
-        id: deposit.memoryId,
-        title: row.title,
-        body: row.body,
-        about: row.about ?? null,
-        status: typeof sentStatus === "string" ? sentStatus : (row.status ?? null),
-      },
-      {
-        day: store.livedDay(),
-        carryDays: t.OPEN_CARRY_DAYS,
-        glimpses: t.OPEN_CARRY_GLIMPSE_TOUCH,
-        exclude,
-        projectFolders: projects,
-        // The folder setting (review of #783): an item in a folder that is off,
-        // paused or observer never has its title pushed into another's result.
-        ...(on === undefined ? {} : { closed: (r: OpenItemHead) => memoryClosedTo(store, r, on, this.scope ?? undefined) }),
-      },
-    );
-    if (hints.length === 0) return {};
+    const entry = {
+      id: deposit.memoryId,
+      title: row.title,
+      body: row.body,
+      about: row.about ?? null,
+      status: typeof sentStatus === "string" ? sentStatus : (row.status ?? null),
+    };
+    const opts = {
+      day: store.livedDay(),
+      carryDays: t.OPEN_CARRY_DAYS,
+      glimpses: t.OPEN_CARRY_GLIMPSE_TOUCH,
+      exclude,
+      projectFolders: projects,
+      // The folder setting (review of #783): an item in a folder that is off,
+      // paused or observer never has its title pushed into another's result.
+      ...(on === undefined ? {} : { closed: (r: OpenItemHead) => memoryClosedTo(store, r, on, this.scope ?? undefined) }),
+    };
+    const hints = closes ? closeHints(store, entry, opts) : [];
+    // A RULE OR FACT THIS WRITE SAYS MAY NO LONGER HOLD (FL3, 2026-12-16,
+    // switch `remember.HOLDS_UNTIL`): the same matcher, over what names a `holdsUntil`.
+    const holds = ends ? holdsHints(store, entry, opts) : [];
+    if (hints.length === 0 && holds.length === 0) return {};
     const ms = performance.now() - started;
-    if (!this.counterpart.observer) this.telemetry(() => void noteCloseHintsShown(this.counterpart.store, deposit.memoryId as string, hints, ms));
-    this.markSeen(hints.map((h) => h.id));
+    const memoryId = deposit.memoryId;
+    if (!this.counterpart.observer) {
+      this.telemetry(() => void noteCloseHintsShown(store, memoryId, hints, ms));
+      this.telemetry(() => void noteCloseHintsShown(store, memoryId, holds, ms, HOLDS_HINT_SHOWN_EVENT));
+    }
+    this.markSeen([...hints, ...holds].map((h) => h.id));
+    const ended =
+      holds.length === 0
+        ? {}
+        : {
+            mayNoLongerHold: holds.map((h) => ({ id: h.id, title: h.title, ...(h.folder === undefined ? {} : { folder: h.folder }), holdsUntil: h.holdsUntil })),
+            mayNoLongerHoldHint: MAY_NO_LONGER_HOLD_HINT,
+          };
+    if (hints.length === 0) return ended;
     const asked = hints.some((h) => h.asked === true) ? mayCloseAskedNote(this.counterpart.ownerDisplayName()) : null;
     const mayClose = hints.map((h) => ({
       id: h.id,
@@ -2843,7 +3129,7 @@ export class McpServer {
       ...(h.settlesWhen === undefined ? {} : { settlesWhen: h.settlesWhen }),
       ...(h.asked === true && asked !== null ? { note: asked } : {}),
     }));
-    return { mayClose, mayCloseHint: MAY_CLOSE_HINT };
+    return { mayClose, mayCloseHint: MAY_CLOSE_HINT, ...ended };
   }
 
   /**
@@ -2917,20 +3203,39 @@ export class McpServer {
    * older memory, by id and title, and the ask — settle it now or let the
    * dream. Empty when none was proposed.
    */
+  /**
+   * A RETELLING THE ENGINE SETTLED (C1, 2026-12-16): the older memory, its
+   * title and the pair, with one line saying nothing is owed and how to undo
+   * it if the two are different things. Nothing when none was settled.
+   */
+  private retoldOf(deposit: DepositResult): Record<string, unknown> {
+    const r = deposit.retold;
+    if (r === undefined) return {};
+    return {
+      retold: { pair: r.pair, over: r.over, ...(r.title === null ? {} : { title: r.title }), cosine: r.cosine },
+      retoldNote: retoldNote(r.pair, r.over, r.title),
+    };
+  }
+
+  /** A settle hint as this server says it: the writer tier's note added on a small tier's host (P2). */
+  settleHint(text: string): string {
+    return smallHint(text, this.writerTier, this.host);
+  }
+
   private slotOf(deposit: DepositResult): Record<string, unknown> {
     const s = deposit.slot;
     if (s === undefined) return {};
     const row = this.counterpart.store.row(s.over);
     const title = row === undefined ? null : (row.title ?? lineOf({ body: row.body }));
-    return { slot: { pair: s.pair, over: s.over, ...(title === null ? {} : { title }), rule: s.rule }, slotHint: SLOT_HINT };
+    return { slot: { pair: s.pair, over: s.over, ...(title === null ? {} : { title }), ...(theySaid(row) === null ? {} : { saidBy: THEY_SAID }), rule: s.rule }, slotHint: this.settleHint(SLOT_HINT) };
   }
 
   /**
    * `recall` — the deeper look. Deposits no memory and touches no physics.
    * Three kinds of ask, exactly one per call:
    *
-   *   - a QUESTION, with a REQUIRED `mode` (Release B, 2026-10-03): `facts`
-   *     (`facts.ts`) or `meaning` (`meaning.ts`), each its own path with its
+   *   - a QUESTION, with a `mode` (Release B, 2026-10-03): `facts`
+   *     (`facts.ts`; the default since 2026-12-22, #847) or `meaning` (`meaning.ts`), each its own path with its
    *     own ranking and its own answer — labeled lines, shipped as `answer`;
    *   - `ids` or a `handle`: an exact address, read whole (`deliberate.ts`).
    *     They take no mode: opening a memory is not a search. A `mode` sent
@@ -3015,7 +3320,7 @@ export class McpServer {
     if (this.observer) return this.standDown("recall");
     // `query` IS `question` (2026-10-14, lightly held): the model sent `query`
     // about twice a day and was refused `no-argument`. Read at the root rather
-    // than refused; `question` wins when both are sent. A mode is still required.
+    // than refused; `question` wins when both are sent.
     const asSent = sent["question"] === undefined && sent["query"] !== undefined ? { ...sent, question: sent["query"] } : sent;
     // A NIGHT RUN'S SHORT IDS (2026-10-23, lean bundles): `ids` and `handle`
     // from this session's dream or reflection — m14, c2, c2#3 — read back to
@@ -3066,7 +3371,7 @@ export class McpServer {
     // handle, or by a facts question that asks for exactly that.
     const stillOpenAsked =
       (typeof handle === "string" && handle.trim().toLowerCase() === STILL_OPEN_HANDLE && args["question"] === undefined && args["ids"] === undefined) ||
-      (handle === undefined && args["ids"] === undefined && args["mode"] === "facts" && typeof args["question"] === "string" && asksStillOpen(args["question"]));
+      (handle === undefined && args["ids"] === undefined && (args["mode"] ?? "facts") === "facts" && typeof args["question"] === "string" && asksStillOpen(args["question"]));
     // LAST NIGHT, WHOLE (2026-10-26, OL1b): "last dream" / "last night".
     if (isLastNightHandle(handle) && args["question"] === undefined && args["ids"] === undefined) {
       return this.lastNightTool(String(handle).trim().toLowerCase());
@@ -3076,7 +3381,7 @@ export class McpServer {
       if (page !== undefined && (typeof page !== "number" || !Number.isInteger(page) || page < 1)) {
         return this.refuse("recall", "page-not-a-positive-integer", {});
       }
-      return this.stillOpenTool(typeof page === "number" ? page : 1, handle === undefined, this.nightClosed());
+      return this.stillOpenTool(typeof page === "number" ? page : 1, handle === undefined, this.nightClosed(), handle === undefined && args["mode"] === undefined);
     }
     const question = args["question"];
     const ids = args["ids"];
@@ -3107,10 +3412,10 @@ export class McpServer {
     const asked = typeof question === "string" && question.trim().length > 0;
     const addressed = (typeof handle === "string" && handle.trim().length > 0) || askedIds.length > 0;
 
-    // A QUESTION, alone: a mode answers it.
+    // A QUESTION, alone: a mode answers it, facts when it names none (#847: a
+    // host that loads tools late guesses `{query}`, and a refusal read as "memory failed").
     if (asked && !addressed) {
-      if (mode === undefined) return this.refuse("recall", "mode-required", { modes: RECALL_MODE_WORDS });
-      return this.askQuestion(question, mode, typeof page === "number" ? page : 1);
+      return this.askQuestion(question, mode ?? "facts", typeof page === "number" ? page : 1, mode === undefined);
     }
 
     // Whose call this is, asked ONCE (review of #390): on Claude Code it is a
@@ -3519,7 +3824,7 @@ export class McpServer {
     return d === null ? {} : { updated: d };
   }
 
-  private stillOpenTool(page: number, routed: boolean, closed: ReadonlySet<string> = NOTHING_CLOSED): ToolResult {
+  private stillOpenTool(page: number, routed: boolean, closed: ReadonlySet<string> = NOTHING_CLOSED, modeDefaulted = false): ToolResult {
     // For this folder, as its wake reads it (O2, 2026-10-26): its own first,
     // the personal ones after, another folder's work not listed or counted;
     // a joined folder the setting has off is not this one's (`folderOn`).
@@ -3554,6 +3859,7 @@ export class McpServer {
         // The check-before-advising line (P8 §4), where a transcript source exists.
         ...(this.transcriptsOffered() ? { check: CHECK_LOG_LINE } : {}),
         ...(routed ? { routed: "a facts question asking what is still open is answered by this handle" } : {}),
+        ...(modeDefaulted ? { modeDefaulted: RECALL_MODE_DEFAULTED } : {}),
         total: items.length,
         page: at,
         pages,
@@ -3612,7 +3918,7 @@ export class McpServer {
    * answer is the mode's own rendering, shipped whole as `answer`; the ids it
    * showed go to the seen set and the quotable record.
    */
-  private async askQuestion(question: string, mode: "facts" | "meaning", page: number): Promise<ToolResult> {
+  private async askQuestion(question: string, mode: "facts" | "meaning", page: number, modeDefaulted: boolean): Promise<ToolResult> {
     const embedded = await embedQuestion(this.embedder, question);
     // THE GATE AGAIN, after this tool's wait: a migration that committed
     // during the embedding's round-trip must not be recalled past.
@@ -3700,6 +4006,7 @@ export class McpServer {
     const payload: Record<string, unknown> = {
       path: "question",
       mode,
+      ...(modeDefaulted ? { modeDefaulted: RECALL_MODE_DEFAULTED } : {}),
       reason: row.reason,
       semantic: row.semantic,
       ...body,
@@ -4161,7 +4468,7 @@ export class McpServer {
         ? { refused: "One kind of ask per call: a question (with a mode), ids, or a handle." }
         : {}),
       ...(result.reason === "no-argument"
-        ? { refused: `Send a question with mode (${RECALL_MODE_WORDS}), or ids, or a handle.` }
+        ? { refused: `Send a question (${RECALL_MODE_WORDS}), or ids, or a handle.` }
         : {}),
       memories: bounded.memories.map((m) => ({ ...m })),
       /** The label the ruling of 2026-09-04 put on every delivered chapter,
@@ -4270,15 +4577,55 @@ export class McpServer {
   }
 
   /**
+   * A RESIDENT'S WAKE (RES1a, 2026-12-17; hosted `residents.ts`): the wake Claude Code's session start hands a
+   * session, for a store a chat host serves. Hosted's own frame runs the model in-process for a resident (a
+   * counterpart that lives on the server, not a person's account), and a resident like Reel lived its days on Claude
+   * Code: the same composition `wake` makes, in Claude Code's order, so what it wakes to reads as it always did.
+   *   - the clock, then the notices and today's plain reminders, then the wake with its lanes where the page put
+   *     them (claude.ai's `chatLanesFirst` moves "Coming up" and "Still open" above the page; this doesn't);
+   *   - no claude.ai session line (the frame passes the session on every call itself; the head tag names it);
+   *   - no morning share and no write-up pointer: Claude Code carries neither at a session start;
+   *   - no night line, whatever the store's `nights`: the frame runs the night itself;
+   *   - its handoffs, as Claude Code shows them, though a `nights: "host"` store's chat wake leaves them out: a
+   *     resident moved in from Claude Code left its continuity there (with the place it lived in as its scope, the
+   *     render matched its last Claude Code wake lane for lane: RES1a's render diff on take3c's day 37).
+   * Claimed as `wake` claims: a result handed in-process is certain delivery. `night`: the night's own quiet wake.
+   * Not a tool, and not in `tools/list`: nothing a client can call, and `wake`'s schema is unchanged.
+   */
+  residentWake(opts: { readonly night?: boolean } = {}): ToolResult {
+    const stale = this.schemaGate("wake");
+    if (stale !== null) return stale;
+    if (!this.desktop) return this.refuse("wake", "unknown-tool", { tool: "wake" });
+    return this.withinCeiling("wake", {}, this.composeChatWake(opts.night === true ? { night: true } : {}, false, undefined, true).result);
+  }
+
+  /**
+   * A RESIDENT'S CONVERSATION ENDED (RES1a; hosted `residents.ts`): its session ends in the registry, as Claude Code's
+   * SessionEnd hook ends one (`noteSession("end")`), so a later wake doesn't name it "Open here now". Hosted's frame
+   * calls it when a conversation closes, when a quiet session replaces an idle one, and after a night. Not a tool.
+   * Never throws: a registry line, never a failure.
+   */
+  residentSessionEnd(sessionId: string): void {
+    if (this.observer || !/^[0-9a-f-]{36}$/.test(sessionId)) return;
+    try {
+      this.lifecycle().noteSession("end", { sessionId, scope: this.scope, at: localDate(this.nowFn(), this.counterpart.store.zone()) });
+    } catch {
+      /* the record ages out on its own */
+    }
+  }
+
+  /**
    * `wakeTool`'s body, and `hookWake`'s with `defer` (see there): the result, the marks held back, and (deferred
    * only) whether a later `wake` would carry what this one left out: a share (`wakeSharePending`) or the
    * write-up pointer (`Lifecycle#writeUpPointerMayBeDue`). Both are reads that write nothing. `fitBytes`
-   * (deferred only, `hookWake`): the text fitted to it, and the marks of what it left out dropped.
+   * (deferred only, `hookWake`): the text fitted to it, and the marks of what it left out dropped. `code`
+   * (`residentWake`): Claude Code's order, with no share, night line or pointer.
    */
   private composeChatWake(
     args: Record<string, unknown>,
     defer: boolean,
     fitBytes?: number,
+    code = false,
   ): { result: ToolResult; commits: (() => void)[]; later: { share: boolean; pointer: boolean } } {
     const commits: (() => void)[] = [];
     if (this.observer) return { result: this.standDown("wake"), commits, later: { share: false, pointer: false } };
@@ -4310,7 +4657,15 @@ export class McpServer {
     // ONE TAG), as a Claude Code session start carries it.
     // A host that runs its own nights (`nights: "host"`) has no use for handoffs:
     // its wake says nothing of one, nor of another open session (journal finding 18).
-    const composeInput = { ...input, ...(this.nights === "host" ? { withoutHandoffs: true } : {}), ...(defer ? { deferStillOpen: true } : {}) };
+    // A resident's wake (`code`) keeps them: Claude Code's shape, and its own continuity.
+    const composeInput = { ...input, ...(this.nights === "host" && !code ? { withoutHandoffs: true } : {}), ...(defer ? { deferStillOpen: true } : {}) };
+    // THE FIRST WAKE OF A DAY READS TODAY (GAUNTLET-R4): with no wake budget (the remote door's default), the
+    // published bundle is delivered as it is, so yesterday's is rendered again for today first
+    // (`Counterpart#catchUpDay`; a no-op once today's is published). The budget stays opt-in.
+    if (this.host === CLAUDE_AI_HOST && this.lifecycleOpts.config?.injectionBudgetBytes === undefined && input.at !== undefined) {
+      const caught = this.counterpart.catchUpDay(input.at);
+      if (caught !== null) this.emit("mcp.wake.day-caught-up", undefined, { reason: caught.reason, bytes: caught.bytes });
+    }
     const woke = lc.composeWake(composeInput, this.lifecycleOpts.config?.injectionBudgetBytes, () => [lc.onboardingMarker(input)]);
     const stillOpenShown = (): void => lc.noteStillOpenShownFor(input, woke);
     if (defer) commits.push(stillOpenShown);
@@ -4329,7 +4684,7 @@ export class McpServer {
     // or asks first (`claudeAiNight`). And none — no share, no owner-facing
     // ask — in a night's own wake (`night`).
     const claudeAi = this.host === CLAUDE_AI_HOST;
-    const dream = claudeAi || night || defer ? null : this.wakeDreamLine(input);
+    const dream = claudeAi || night || defer || code ? null : this.wakeDreamLine(input);
     // A host that runs nights itself (`nights: "host"`, JS1): no line, no claim.
     // A client whose chat can't hold the night's chain (GW1): one plain line, no claim. Never the hooks door's (`defer`).
     const noChain = !defer && runsNoNightChain(this.callClient === undefined ? this.clientName : this.callClient);
@@ -4338,11 +4693,11 @@ export class McpServer {
     // next freshly initialized chat gets it. A store that never had one keeps the fallback (claude.ai keeps
     // its connection ids all day, remote NOTES), deploy or not.
     const unknown = !noChain && !defer && this.callUnknownConnection && this.noNightChainSeen();
-    const firstChat = claudeAi && !night && this.nights === "first-chat";
+    const firstChat = claudeAi && !night && !code && this.nights === "first-chat";
     if (unknown && firstChat) this.quietUnknownNight(input);
     const nightLine = firstChat && !unknown ? this.claudeAiNight(input, defer ? commits : null, noChain) : null;
     // Deferred: no share (carrying it is its claim, and builds its words), so a later `wake` carries it.
-    const share = night || defer ? null : this.wakeShareLine(input);
+    const share = night || defer || code ? null : this.wakeShareLine(input);
     // A CHAT'S DELETES STILL HELD (HD1): counted, never titled — titles would
     // show again what was asked gone. Not in a night's own wake.
     const notices = [this.wakeUpdateLine(), this.wakeDoctorLine(night), night ? null : this.wakeHeldLine()].filter((l): l is string => l !== null);
@@ -4364,6 +4719,8 @@ export class McpServer {
     // that cuts a long tool result cuts from the end — so it rides first.
     const parts: ClaudeAiWakeParts = {
       session: input.sessionId,
+      // WK-feel: the feelings ask, in a daytime chat's wake; not a night's own (the demo's), nor the hooks door's.
+      feelings: night || defer ? null : CHAT_FEELINGS_LINE,
       share: share === null ? [] : [share],
       lead,
       wake: `${ONE_TAG_LINE ? tags : ""}${woke.text}`,
@@ -4380,7 +4737,10 @@ export class McpServer {
       if (fitted.cut) commits.length = 0;
       else if (!fitted.threadsShown && commits.includes(stillOpenShown)) commits.splice(commits.indexOf(stillOpenShown), 1);
     }
-    const composed = claudeAi
+    const composed = code
+      ? // A RESIDENT'S (`residentWake`): Claude Code's session start, the clock, its lines, then the wake as composed.
+        [`${[lc.nowLine(), ...(ONE_TAG_LINE ? [] : [tags.trimEnd()]), ...notices, ...told.map((r) => plainContextLine(r))].join("\n")}\n${ONE_TAG_LINE ? tags : ""}${woke.text}`.trimEnd(), ...(meet === null ? [] : [meet.text])].join("\n\n")
+      : claudeAi
       ? // CLAUDE.AI'S SHAPE (`chat-wake.ts`): one short session line, what is
         // for the person first, the same words otherwise.
         (fitted?.text ?? claudeAiWakeText(parts))
@@ -4397,7 +4757,7 @@ export class McpServer {
     if (cutHere) commits.length = 0;
     const body = cutHere && fitBytes !== undefined ? cutToFit(composed, fitBytes) : composed;
     // Deferred: no write-up pointer (delivering it is its mark); a later `wake` gives it.
-    const pointer = defer
+    const pointer = defer || code
       ? ""
       : lc.deliverWriteUpAsk(input, Buffer.byteLength(body, "utf8"), {
           limit: ADAPTER_TUNABLES.TOOL_RESULT_CHARS,
@@ -4427,10 +4787,14 @@ export class McpServer {
       // The hook's cap (PLG1-F): how many parts the fit left out, and whether it had to cut on a line.
       ...(defer && fitBytes !== undefined ? { trimmed: fitted?.dropped.size ?? 0, cut: fitted?.cut === true || cutHere } : {}),
     });
+    // GAUNTLET-R2 (12-19, item 2): on the remote door the scope is the one `claude-ai:` place every AI on the account
+    // shares, a name no model needs; ChatGPT read it out as "the Claude AI scope". So that door's payload leaves it
+    // out (nothing reads it: the call log and the hooks door take `session`, residents `session` and `wake`). The
+    // scope itself is unchanged, and Desktop's payload keeps it.
     const payload: Record<string, unknown> = {
       session: input.sessionId,
-      scope: this.scope,
-      host: this.host,
+      ...(this.host === CLAUDE_AI_HOST ? {} : { scope: this.scope }),
+      host: this.wokenHost(),
       wake: text,
     };
     // THE BRIEFING AS TEXT, not as JSON: whichever of the two a host hands the
@@ -4540,7 +4904,7 @@ export class McpServer {
       }
       const setting = offer.headless ? "auto" : "ask";
       this.emit("mcp.wake.dream", input.sessionId, { told: true, state: offer.state, setting, firstChat: true, reflects: offer.reflects !== null });
-      return claudeAiNightLine({ session: input.sessionId, setting, reflects: offer.reflects, who: this.counterpart.ownerDisplayName() ?? "the person" });
+      return claudeAiNightLine({ setting, reflects: offer.reflects, who: this.counterpart.ownerDisplayName() ?? "the person" });
     } catch {
       return null;
     }
@@ -4937,8 +5301,9 @@ export class McpServer {
     cover?: false | { readonly session: string },
     scope?: string,
     writeUp?: { readonly session: string; readonly happenedOn: string | null },
+    check?: { readonly since: number },
   ): Promise<{ outcomes: Record<string, unknown>[]; deposited: number; duplicates: number; entries: Record<string, unknown>[]; notes: WriteNotes[] }> {
-    return sessionEndPart.depositEntries(this, raw, session, cover, scope, writeUp);
+    return sessionEndPart.depositEntries(this, raw, session, cover, scope, writeUp, check);
   }
 
   private writeUpField(args: Record<string, unknown>, extra: Record<string, unknown>): Promise<ToolResult> {
@@ -5526,7 +5891,13 @@ export class McpServer {
   /** What the write tools' cleaning reads against: today in the store's zone, and the embedder when there is one. */
   private normalizeContext(): NormalizeContext {
     const embedder = this.embedder;
-    return { today: this.today(), zone: this.counterpart.store.zone(), placeByMeaning: embedder === null ? null : meaningPlacer(embedder) };
+    return {
+      today: this.today(),
+      zone: this.counterpart.store.zone(),
+      placeByMeaning: embedder === null ? null : meaningPlacer(embedder),
+      // As `carryThread` finds the thread it would carry on (review of #1022, F2).
+      isOpen: (id) => this.counterpart.openThreadOf(id) !== null,
+    };
   }
 
   /**
@@ -5545,6 +5916,13 @@ export class McpServer {
     const extra = notes.payload(factDrops);
     if (Object.keys(extra).length === 0) return result;
     return this.result({ ...body, ...extra }, result.isError === true);
+  }
+
+  /** The answer with its `removed` sentence, when there is one (`server-args.ts#removedOf`). */
+  private withRemoved(result: ToolResult, args: Record<string, unknown>, notes: WriteNotes): ToolResult {
+    const body = result.structuredContent;
+    const said = removedOf(args, body["stored"] === true, body["gate"], notes.removed);
+    return said.removed === undefined ? result : this.result({ ...body, ...said }, result.isError === true);
   }
 
   /**

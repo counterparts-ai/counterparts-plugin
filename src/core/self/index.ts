@@ -58,7 +58,7 @@ import {
   summaryOf,
   summaryTitle,
 } from "./summaries.js";
-import { scanSecrets } from "../encode/secrets.js";
+import { redactSecrets, redactTitle, scanSecrets } from "../encode/secrets.js";
 import {
   IDENTITY_CORE_ROLE,
   byteLength,
@@ -357,6 +357,11 @@ export interface WakeShown {
   readonly hash: string;
   /** The host's reported budget the render was composed under, or null. */
   readonly ceiling: number | null;
+  /**
+   * The date the render was composed for (GAUNTLET-R4, 2026-12-20): what "Coming up" read as today. Absent on a
+   * record written before it, or a render that named no date. `Counterpart#catchUpDay` reads it.
+   */
+  readonly at?: string;
   /** The composition's budget (`BriefingRequest.budgetBytes`). */
   readonly budget: number;
   readonly lend: number;
@@ -397,10 +402,12 @@ export function wakeShown(store: Pick<Store, "getMeta">): WakeShown | null {
     if (r["v"] !== 1 || identity === null || craft === null || hints === null || moreIdentity === null || moreCraft === null || budget === null) {
       return null;
     }
+    const at = r["at"];
     return {
       v: 1,
       hash,
       ceiling: num(r["ceiling"]),
+      ...(typeof at === "string" && at.length > 0 ? { at } : {}),
       budget,
       lend: num(r["lend"]) ?? 0,
       handoffLend: num(r["handoffLend"]) ?? 0,
@@ -2606,6 +2613,8 @@ export class Self {
    * console writes `owner`, and `writer` is S2's.
    */
   revisePage(body: string, opts: PageWriteOptions): PageRevision {
+    // The reason is kept with every version and on the log: scanned too (2026-12-22).
+    opts = { ...opts, reason: redactSecrets(opts.reason) };
     const day = opts.day ?? this.store.livedDay();
     // THE PAGE'S OWN "LAST REVISED" LINE IS LEFT OUT (2026-10-09), before the
     // caps and the gate see it: the wake dates the page, and a stored page that
@@ -2811,7 +2820,7 @@ export class Self {
               // (2026-10-20), so a page kept at the run's end keeps it.
               ...(opts.trace === undefined ? {} : { trace: traceFor(storedAs(text), opts.trace).trace }),
               // What it named as set down (PG1), kept with it for the run's end.
-              ...(opts.setDown === undefined || opts.setDown.length === 0 ? {} : { setDown: opts.setDown.map((n) => ({ line: n.line, why: n.why, ...(n.skill === undefined ? {} : { skill: n.skill }) })) }),
+              ...(opts.setDown === undefined || opts.setDown.length === 0 ? {} : { setDown: opts.setDown.map((n) => ({ line: redactSecrets(n.line), why: redactSecrets(n.why), ...(n.skill === undefined ? {} : { skill: n.skill }) })) }),
             },
           },
         });
@@ -3239,6 +3248,7 @@ export class Self {
    * a session's judgement in the moment earns that.
    */
   clearPage(opts: { reason: string; day?: number }): PageRevision {
+    opts = { ...opts, reason: redactSecrets(opts.reason) };
     const day = opts.day ?? this.store.livedDay();
     const none = {
       id: null,
@@ -4045,6 +4055,12 @@ export class Self {
     // and a credential in one landed durably before this gate existed (found by
     // the composition root's caller-universality test, fixed the same day). The
     // gate's text — possibly redacted — is what gets written, never the draft.
+    // The title is scanned by itself (2026-12-22), whole, before the line below may cut it.
+    if (opts.title !== undefined) {
+      const { title, ...rest } = opts;
+      const kept = redactTitle(title);
+      opts = kept === "" && title.trim() !== "" ? rest : { ...rest, title: kept };
+    }
     // A CHAPTER TITLE IS A LINE (OM27-A, P3(a)): on the episode's first
     // chapter, the one whose title is kept, a title that is the chapter
     // written into its heading moves whole to the head of the text, before
@@ -4816,6 +4832,7 @@ function shownRecord(briefing: BriefingResult, lanes: Lanes, req: BoundaryReques
     v: 1,
     hash,
     ceiling: req.ceilingBytes === undefined || req.omit !== undefined ? null : req.ceilingBytes,
+    ...(req.at === undefined ? {} : { at: req.at }),
     budget: req.budgetBytes,
     lend: req.omit !== undefined ? 0 : whole(req.lendBytes),
     handoffLend: req.omit !== undefined ? 0 : whole(req.handoffLendBytes),

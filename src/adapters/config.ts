@@ -465,6 +465,14 @@ export interface AdapterConfig {
   readonly shares?: "on" | "off";
   readonly sharesPerWeek?: number;
   /**
+   * "SAME AS" LINKS, as the host wants them (S2, 2026-12-20;
+   * `CounterpartOptions.sameLinks`): `"sameLinks": "off"` and the night lays no
+   * link and a relay none at birth. Hosted writes it here for the worker's night
+   * (off unless `HOSTED_SAME_LINKS=1`). Read leniently: only `"off"`/`"on"`.
+   * Absent: on.
+   */
+  readonly sameLinks?: "on" | "off";
+  /**
    * SESSION ARMS (2026-11-30, `core/recall/arms.ts`): `"sessionArms": true`
    * opts this store into measured recall changes — each armed change runs its
    * old path in about half the sessions, and the `recall.decision` row says
@@ -483,6 +491,20 @@ export interface AdapterConfig {
    * exactly as before. Read leniently and quietly: only `true` turns it on.
    */
   readonly lookBack?: true;
+  /**
+   * THE WRITER TIER (P2, 2026-12-17; board #187, Mike's go #182): which model
+   * writes this memory, as the install declares it — `"writer": {"tier":
+   * "small"}` for a smaller, cheaper model (Haiku, a mini), and the write
+   * tools on Claude Code and Codex carry a short writer's checklist after
+   * their usual words (`mcp/writer-tier.ts`). Absent, or `"standard"`: every
+   * word exactly as before. DECLARED, never sniffed from a model name: the
+   * model is unknown when the tool list is served, and on hosted not known at
+   * all; a Claude Code model id read at server start is a later refinement.
+   * Read leniently and quietly: only `"small"` is kept; any other value,
+   * a typo included, is the standard tier, never a reason to stand the
+   * configuration down.
+   */
+  readonly writer?: { readonly tier: "small" };
   /**
    * TRANSCRIPT SEARCH (P8 lane S, 2026-12-06), read leniently and quietly.
    * `claudeCode: false` stops reading Claude Code's own transcripts (on by
@@ -565,8 +587,10 @@ export function loadConfig(raw: unknown): LoadedConfig {
     updateCheck?: false;
     shares?: "on" | "off";
     sharesPerWeek?: number;
+    sameLinks?: "on" | "off";
     sessionArms?: true;
     lookBack?: true;
+    writer?: { tier: "small" };
     transcripts?: { claudeCode?: boolean; everywhere?: boolean };
     retired?: string[];
     timeZone?: string;
@@ -769,12 +793,16 @@ export function loadConfig(raw: unknown): LoadedConfig {
   // THE MORNING SHARE (2026-11-13): lenient and quiet, like the update check.
   const shares = rec["shares"];
   if (shares === "off" || shares === "on") out.shares = shares;
+  const sameLinks = rec["sameLinks"];
+  if (sameLinks === "off" || sameLinks === "on") out.sameLinks = sameLinks;
   const sharesPerWeek = rec["sharesPerWeek"];
   if (typeof sharesPerWeek === "number" && Number.isFinite(sharesPerWeek) && sharesPerWeek >= 0) out.sharesPerWeek = Math.floor(sharesPerWeek);
   // SESSION ARMS (2026-11-30): lenient and quiet; only `true` opts in.
   if (rec["sessionArms"] === true) out.sessionArms = true;
   // THE LOOK-BACK (A, 2026-12-04): lenient and quiet; only `true` opts in.
   if (rec["lookBack"] === true) out.lookBack = true;
+  // THE WRITER TIER (P2): lenient and quiet; only "small" (any case, spaces trimmed) is kept.
+  if (readWriterTier(rec["writer"]) === "small") out.writer = { tier: "small" };
   // TRANSCRIPT SEARCH (P8 lane S): lenient and quiet; a field of another type is not read.
   const transcripts = rec["transcripts"];
   if (transcripts !== null && typeof transcripts === "object" && !Array.isArray(transcripts)) {
@@ -1169,9 +1197,34 @@ export function shareOptions(config: AdapterConfig): { shares?: "on" | "off"; sh
   };
 }
 
+/** The configuration's "same as" links setting (S2), as `Counterpart.open` and `openServer` take it: only what the file set. */
+export function sameLinksOption(config: AdapterConfig): { sameLinks?: "on" | "off" } {
+  return config.sameLinks === undefined ? {} : { sameLinks: config.sameLinks };
+}
+
 /** The configuration's look-back (A, 2026-12-04), as `Counterpart.open` and `openServer` take it: only what the file set. */
 export function lookBackOption(config: AdapterConfig): { lookBack?: true } {
   return config.lookBack === true ? { lookBack: true } : {};
+}
+
+/** The writer tiers an install may declare (P2): `standard` is today's words; `small` adds the checklist. */
+export const WRITER_TIERS = ["standard", "small"] as const;
+export type WriterTier = (typeof WRITER_TIERS)[number];
+
+/**
+ * A `writer` block's tier, read leniently (P2): `{"tier": "small"}` is small;
+ * absent, `"standard"`, an unknown word, another type or a block that is not
+ * an object is standard. Never throws.
+ */
+export function readWriterTier(block: unknown): WriterTier {
+  if (block === null || typeof block !== "object" || Array.isArray(block)) return "standard";
+  const tier = (block as Record<string, unknown>)["tier"];
+  return typeof tier === "string" && tier.trim().toLowerCase() === "small" ? "small" : "standard";
+}
+
+/** The configuration's writer tier (P2), as `openServer` takes it: only what the file set. */
+export function writerTierOption(config: AdapterConfig): { writerTier?: "small" } {
+  return config.writer?.tier === "small" ? { writerTier: "small" } : {};
 }
 
 /**

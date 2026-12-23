@@ -73,12 +73,12 @@ import {
   saveSessionSemantic,
   RATED_MAX_PER_CALL,
   RATED_ROW_IDS_MAX,
+  ledLines,
   rateableSet,
   ratedCoverage,
   readRatings,
   planRatedUse,
   refreshHabituation,
-  refreshHold,
   NO_RATED_USE,
   RATED_SAME_TURN_ROWS,
   isBeliefRow,
@@ -120,6 +120,7 @@ import type {
   UpdatesResolution,
 } from "./remember/index.js";
 import { redactSecrets, scanSecrets } from "./encode/index.js";
+import { redactTitle } from "./encode/secrets.js";
 import { TUNABLES as SCHEMAS_TUNABLES } from "./schemas/tunables.js";
 import { similarity as textSimilarity } from "./remember/updates.js";
 import { OWN_PLUMBING_META_KEY } from "./remember/own-plumbing.js";
@@ -135,7 +136,7 @@ import {
   undo as undoContradiction,
   writeNeighbours,
 } from "./reconsolidation.js";
-import type { HeldUpdate, Neighbour, SettleInput, SettleOutcome, SlotOutcome, UndoOutcome } from "./reconsolidation.js";
+import type { AskFolders, HeldUpdate, Neighbour, SettleInput, SettleOutcome, SlotOutcome, UndoOutcome } from "./reconsolidation.js";
 import { Schemas, supportWeightText } from "./schemas/index.js";
 import {
   HANDOFF_CLEARED_EVENT,
@@ -502,6 +503,8 @@ export class Counterpart {
   private readonly vectors: VectorSource | undefined;
   /** The host's `pageWriter.mode` (`session` when absent): who runs the nightly writer. */
   private readonly pageWriterModeOpt: PageWriterMode;
+  /** "Same as" links on (S2; `CounterpartOptions.sameLinks`): false on a host that set them off. */
+  readonly sameLinksOn: boolean;
   /** The package version this process runs, when the adapter said (`CounterpartOptions.build`). */
   private readonly build: string | null;
   private reportedBudget: number | null;
@@ -557,6 +560,7 @@ export class Counterpart {
     if (opts.dir !== undefined) assertSafeDataDir(opts.dir);
     this.observer = isObserver(opts);
     this.pageWriterModeOpt = opts.pageWriterMode ?? "session";
+    this.sameLinksOn = opts.sameLinks !== "off";
     this.build = typeof opts.build === "string" && opts.build.length > 0 ? opts.build : null;
     this.onEvent = opts.onEvent;
     this.nowFn = opts.now ?? ((): number => Date.now());
@@ -4547,7 +4551,7 @@ export class Counterpart {
     }
   }
 
-  creditDrewOn(sessionId: string, named: readonly string[], opts: { at?: string } = {}): DrewOnResult {
+  creditDrewOn(sessionId: string, named: readonly string[], opts: { at?: string; opened?: Iterable<string> } = {}): DrewOnResult {
     const day = this.store.livedDay();
     const ids = [...new Set(named.map((id) => id.trim()).filter((id) => id.length > 0))];
     const credited: string[] = [];
@@ -4574,7 +4578,7 @@ export class Counterpart {
     let slots =
       DREW_ON_MAX_PER_BOUNDARY -
       Object.values(state.credited).filter((c) => c.tier === "engaged" && c.day === day && c.turn === state.turn).length;
-    for (const id of ids) {
+    for (const id of new Set(ids.map(this.linesOf(sessionId, ids, shown, opts.opened)))) {
       const refuse = (reason: string): void => {
         refused.push({ id, reason });
       };
@@ -4667,6 +4671,35 @@ export class Counterpart {
   }
 
   /**
+   * A summary's line may lead with the folded memory that matched
+   * (`recall/fold-lead.ts`), so its first id is the part's while the showing on
+   * record is the summary's. A part's id named back (`rated`, `drewOn`) means
+   * that line: this gives the id to read each as. An id shown, credited or
+   * opened itself (`opened`: what the adapter's tools handed the session) stays, and so does a part whose summary is named by its own id in the same call.
+   */
+  private linesOf(sessionId: string, named: readonly string[], shown: { has(id: string): boolean }, opened: Iterable<string> = []): (id: string) => string {
+    if (!named.some((id) => id.length > 0 && !shown.has(id))) return (id) => id;
+    const led = ledLines(this.store, sessionId, RECALL_DECISION_EVENT);
+    const own = new Set(named);
+    // Opened, and credited for it at an earlier boundary: known after a restart too.
+    const itself = new Set([...opened, ...Object.keys(this.recall.gateState(sessionId).credited)]);
+    return (id) => {
+      const line = shown.has(id) || itself.has(id) ? undefined : led.get(id);
+      return line === undefined || !shown.has(line) || own.has(line) ? id : line;
+    };
+  }
+
+  /** `rated` entries, each given by a part's id read as its line's (`linesOf`). */
+  private ratedByPart(sessionId: string, entries: readonly unknown[], shown: { has(id: string): boolean }): readonly unknown[] {
+    const idOf = (e: unknown): string => {
+      const raw = e !== null && typeof e === "object" ? (e as { id?: unknown }).id : undefined;
+      return typeof raw === "string" ? raw.trim() : "";
+    };
+    const line = this.linesOf(sessionId, entries.map(idOf), shown);
+    return entries.map((e) => (line(idOf(e)) === idOf(e) ? e : { ...(e as object), id: line(idOf(e)) }));
+  }
+
+  /**
    * THE `rated` FIELD (2026-10-14; Mike's call, lightly held): the session
    * scores the memories it was shown, 0–3, on `session_end` —
    * `recall/rated.ts` holds the anchors, the lanes and the validation. One
@@ -4741,7 +4774,7 @@ export class Counterpart {
     for (const [id, c] of Object.entries(state.credited)) {
       if (c.tier === "engaged" && c.day === day && c.turn === state.turn) drewOn.add(id);
     }
-    const { rated, refused, replaced } = readRatings(entries, shown, drewOn);
+    const { rated, refused, replaced } = readRatings(this.ratedByPart(sessionId, entries, shown), shown, drewOn);
     let floor = 0;
     /**
      * Co-use pairs this session already linked ON THIS TURN (review of #525):
@@ -4817,8 +4850,6 @@ export class Counterpart {
     }
     // The habituation note, rebuilt from the rows this one now belongs to.
     if (recorded) used = { ...used, habituated: refreshHabituation(this.store, day, this.recall.tunables) };
-    // LT3-D (`recall/demote.ts`): its note too, only for an armed session while the arm is live.
-    if (recorded) refreshHold(this.store, sessionId, day, opts.at ?? this.store.today(), this.recall.tunables);
     this.emit("counterpart.rated", sessionId, {
       day,
       sent: entries.length,
@@ -5433,10 +5464,12 @@ export class Counterpart {
    * The nearest few live memories of one just written (`reconsolidation.ts
    * #writeNeighbours`), for the write's result — minus the memory it updates.
    */
-  writeNeighbours(id: string, opts: { exclude?: readonly string[]; session?: string | null; limit?: number }): Neighbour[] {
+  writeNeighbours(id: string, opts: { exclude?: readonly string[]; session?: string | null; limit?: number; openAsk?: boolean; askFolders?: AskFolders }): Neighbour[] {
     try {
       return writeNeighbours(this.store, {
         id,
+        ...(opts.openAsk === undefined ? {} : { openAsk: opts.openAsk }),
+        ...(opts.askFolders === undefined ? {} : { askFolders: opts.askFolders }),
         ...(opts.limit === undefined ? {} : { limit: opts.limit }),
         ...(opts.exclude === undefined ? {} : { exclude: opts.exclude }),
         ...(opts.session === undefined ? {} : { session: opts.session }),
@@ -5625,6 +5658,7 @@ export class Counterpart {
       ...(ctx.host === undefined ? {} : { host: ctx.host }),
       ...(ctx.readerSelf === undefined ? {} : { readerSelf: ctx.readerSelf }),
       ...(ctx.readerMeta === undefined ? {} : { readerMeta: ctx.readerMeta }),
+      ...(ctx.relayedFrom === undefined ? {} : { relayedFrom: ctx.relayedFrom }),
     });
   }
 
@@ -5708,7 +5742,10 @@ export class Counterpart {
     // The GATE's text, never the draft — the same rule ingestion follows.
     const body = verdict.text !== undefined && verdict.text.length > 0 ? verdict.text : text;
     const { scope } = opts;
-    const written = this.self.appendChapter(sessionId, body, opts);
+    // A value taken out of the text goes from the title too; only here is the text still whole. A title left empty is not sent.
+    const { title, ...untitled } = opts;
+    const kept = title === undefined ? "" : redactTitle(title, text);
+    const written = this.self.appendChapter(sessionId, body, kept === "" && (title ?? "").trim() !== "" ? untitled : opts.title === undefined ? opts : { ...opts, title: kept });
     // A CHAPTER WRITES THE SESSION'S STRETCH UP (2026-09-30): a claim naming
     // the episode and the chapter, with no proposal behind it, in the one file
     // the coverage ledger reads — in the project it was written in only.
@@ -6557,7 +6594,9 @@ export class Counterpart {
    * ceiling next runs: the turn-end worker (`runner.ts`, after the cycle) and
    * the nightly process (`night-run.ts`, after the child returns). Not at
    * SessionStart, whose wake ranks nothing and writes nothing (self CONTRACT
-   * §5 G1). Its `self.briefing` row says `refresh` and which triggers.
+   * §5 G1) — except the day's first wake on a store with no wake budget, whose
+   * bundle is yesterday's (`catchUpDay`, GAUNTLET-R4). Its `self.briefing` row
+   * says `refresh` and which triggers.
    *
    * AND WHEN ANOTHER BUILD PUBLISHED IT (2026-10-02, `version`): the first
    * turn-end after an install re-renders the wake the old version composed,
@@ -6566,6 +6605,32 @@ export class Counterpart {
    */
   refreshWake(input?: { budgetBytes?: number; at?: string; trigger?: WakeTrigger }): WakeRefreshReport {
     return boundaryPart.refreshWake(this, input);
+  }
+
+  /**
+   * THE FIRST WAKE OF A DAY READS TODAY (GAUNTLET-R4, 2026-12-20). A store whose wake has no budget of its own
+   * (hosted's claude.ai and ChatGPT stores: the budget is opt-in, `hosted/src/tenants.ts#wakeBudgetBytes`) delivers
+   * the bundle the last boundary published, and the day's first boundary starts only after the first wake is
+   * composed. So the day's first wake served yesterday's bundle: "Coming up" said "none due today" with a plan due
+   * today. Called before that wake is composed: when the published bundle was composed for a date before `at` (or
+   * says no date: a bundle from before this), it is rendered again for `at`, in the room it was composed in
+   * (`WakeShown.ceiling`; none, nothing is invented), as `refreshWake` renders (trigger `day`). Null when there is
+   * nothing to catch up — no bundle, already today's, no ceiling, observer — or anything throws.
+   */
+  catchUpDay(at: string): WakeRefreshReport | null {
+    if (this.observer || this.reportedBudget !== null || !isDay(at)) return null;
+    try {
+      const bundle = this.store.getMeta(BRIEFING_KEY);
+      if (bundle === undefined || bundle.length === 0) return null;
+      const shown = wakeShown(this.store);
+      if (shown === null || shown.ceiling === null) return null;
+      if (shown.hash === hashText(bundle) && shown.at !== undefined && shown.at >= at) return null;
+      return this.refreshWake({ at, trigger: "day" });
+    } catch (err) {
+      // Said, never silent (review of #1063): the wake goes on with the published bundle.
+      this.emit("counterpart.wake.day-catch-up.failed", undefined, { error: err instanceof Error && err.name.length > 0 ? err.name : "UNKNOWN" });
+      return null;
+    }
   }
 
   private republish(
@@ -6713,6 +6778,11 @@ export class Counterpart {
 
   private carryReminder(p: Proposal, sentStatus?: MemoryStatus | null, writerDay?: string | null): ReminderCarryPlan {
     return depositPart.carryReminder(this, p, sentStatus, writerDay);
+  }
+
+  /** The open row a thread named by `id` lives on, as `carryThread` finds it (`counterpart-deposit.ts#openThreadOf`), or null. */
+  openThreadOf(id: string): string | null {
+    return depositPart.openThreadOf(this, id);
   }
 
   private reminderHolder(target: string, followThread = true): string | null {

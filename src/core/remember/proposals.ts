@@ -23,7 +23,8 @@ import { SETTLE_HOWS, cutPhrase } from "../types.js";
 import type { Kind, Salience, SettleHow } from "../types.js";
 import { hashText } from "../store/prose.js";
 import type { WriteFacts } from "../store/index.js";
-import { isDay, isRecurrence, parseCalendarDate } from "../time.js";
+import { isDay, isRecurrence, parseCalendarDate, readLooseDate } from "../time.js";
+import { TUNABLES } from "./tunables.js";
 import type { Recurrence } from "../time.js";
 import { randomBytes } from "node:crypto";
 
@@ -283,6 +284,18 @@ export function cleanSettlesWhen(v: string): string | null {
   return kept.length === 0 ? null : kept;
 }
 
+/**
+ * A HOLDS-UNTIL THAT IS A DATE (FL3, 2026-12-16): the phrase whole, or after
+ * one leading "until", "till", "through" or "by", read by `time.ts` as an
+ * `eventDate` sent in words is (`readLooseDate`, leaning ahead of `today`): a
+ * day, a month, a range, "next Friday". Never a date inside a sentence. The
+ * date's shape as stored, or null.
+ */
+export function holdsUntilDate(phrase: string, today: string, zone?: string): string | null {
+  const bare = phrase.trim().replace(/^(?:until|till|through|by)\s+/iu, "");
+  return readLooseDate(bare, today, "ahead", zone)?.text ?? null;
+}
+
 export type IntakeResult =
   | {
       ok: true;
@@ -300,7 +313,7 @@ export type IntakeResult =
  * ordinary span, read by the fallback (§3, §4.1 G8), so this returns the salvaged
  * text alongside the reason.
  */
-export function intake(raw: unknown): IntakeResult {
+export function intake(raw: unknown, clean: (text: string) => string = (t) => t): IntakeResult {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     return { ok: false, reason: "NOT_AN_OBJECT", text: typeof raw === "string" ? raw : null, dropped: [] };
   }
@@ -420,11 +433,16 @@ export function intake(raw: unknown): IntakeResult {
   // WHAT WOULD SETTLE IT (2026-10-27, S1): only beside an open flag. A phrase
   // with no flag is dropped and counted; a blank or non-text one too; `null`
   // beside the flag says "no trigger" to a revision that would carry one.
+  // Since FL3 (2026-12-16, switch `HOLDS_UNTIL`, off by default): on a memory
+  // NOT open, a phrase is kept too, and minted as what it holds until
+  // (`meta.holdsUntil`, `mint.ts`); one that is a date the door already sent
+  // on as the `eventDate` (the MCP door's cleaning, `readHoldsDate`).
   if (rec["settlesWhen"] !== undefined) {
     const sw = rec["settlesWhen"];
-    const kept = typeof sw === "string" ? cleanSettlesWhen(sw) : null;
+    const kept = typeof sw === "string" ? cleanSettlesWhen(clean(sw)) : null;
     if (draft.unresolved && sw === null) draft.settlesWhen = null;
     else if (draft.unresolved && kept !== null) draft.settlesWhen = kept;
+    else if (!draft.unresolved && kept !== null && TUNABLES.HOLDS_UNTIL) draft.settlesWhen = kept;
     else if (sw !== null) dropped.push("settlesWhen");
   }
   // What was SAID, before the quiet default above: a revision carries over
@@ -466,6 +484,8 @@ export type GateVerdict =
       ok: true;
       /** Possibly redacted / hedged. This — never the draft — becomes the memory. */
       content: string;
+      /** The title without a card or Social Security number; null when nothing was left. Absent: the draft's stands. */
+      title?: string | null;
       aliases?: readonly string[];
       feeling?: Feeling | null;
       /**
@@ -666,7 +686,8 @@ export async function prepareProposal(
     return base;
   }
 
-  const parsed = intake(raw);
+  // `settlesWhen` is kept beside the memory: scanned here, before it is cut.
+  const parsed = intake(raw, (t) => buffer.redactedText(t));
   if (!parsed.ok) {
     // Degrade to an ordinary span rather than lose the material (§4.1 G8).
     let degraded = false;
@@ -688,9 +709,14 @@ export async function prepareProposal(
   }
 
   const draft = parsed.draft;
-  const contentHash = hashText(normalize(draft.content));
+  // Over the REDACTED text: this hash is kept in the ledger and on events. Text with
+  // no secret hashes as it always has, so an old row still finds its repeat.
+  const redacted = buffer.redactedText(draft.content);
+  const contentHash = hashText(normalize(redacted));
   const priors = buffer.proposalRecords<ProposalRecord>(ctx.scope);
-  if (priors.some((p) => p.accepted && p.contentHash === contentHash && (ctx.repeats?.(p) ?? true))) {
+  // Never a repeat when the scan took something out: the value may be what changed, and only a
+  // hash of it could tell. A write sent twice then lands twice, both without the value.
+  if (redacted === draft.content && priors.some((p) => p.accepted && p.contentHash === contentHash && (ctx.repeats?.(p) ?? true))) {
     // Two identical deposits cover different spans, so their SPAN hashes differ and
     // span dedup would miss the repeat. Content is the identity (§4.1 G9).
     buffer.emit("remember.proposal.duplicate", contentHash, { session: ctx.session });
@@ -763,7 +789,7 @@ export async function prepareProposal(
     scope: ctx.scope,
     content: verdict.content,
     kind,
-    title: draft.title ?? null,
+    title: verdict.title !== undefined ? verdict.title : draft.title ?? null,
     // The author's three dimensions, with novelty STRIPPED explicitly before
     // the gate's computed value is applied: novelty is prediction error at
     // encoding — computed, never claimed (§2.9) — and relying on the gate's
@@ -783,7 +809,8 @@ export async function prepareProposal(
     // An AUTHORED `updates` settles: `changed` when the author did not say.
     ...(draft.updates === undefined ? {} : { how: draft.how ?? "changed", howSent: draft.how !== undefined }),
     unresolved: draft.unresolved === true,
-    ...(draft.unresolved === true && draft.settlesWhen !== undefined ? { settlesWhen: draft.settlesWhen } : {}),
+    // Beside the open flag; or, with the switch on, a rule or fact's holds-until (FL3).
+    ...(draft.settlesWhen !== undefined && (draft.unresolved === true || (TUNABLES.HOLDS_UNTIL && draft.settlesWhen !== null)) ? { settlesWhen: draft.settlesWhen } : {}),
     eventDate: draft.eventDate ?? null,
     remind: draft.eventDate === undefined ? null : draft.remind ?? "quiet",
     recurring: draft.eventDate === undefined ? null : draft.recurring ?? null,

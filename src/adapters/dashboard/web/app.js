@@ -849,7 +849,7 @@ function hideTip() {
 }
 
 // src/adapters/dashboard/web/shared/voice.js
-var MY_NAME = "Claude";
+var MY_NAME = "your counterpart";
 function ownersWord(owner) {
   if (!owner)
     return "yours";
@@ -1619,7 +1619,7 @@ var resize2 = () => resize();
 // src/adapters/dashboard/web/pages/home/sections/start.js
 var NAMES = { claude: "Claude", chatgpt: "ChatGPT", gemini: "Gemini" };
 var OPEN = { claude: "https://claude.ai/new", chatgpt: "https://chatgpt.com/", gemini: "https://gemini.google.com/" };
-function startWords({ ai, hello, count, setup, first }) {
+function startWords({ ai, hello, count, setup, first, called, already }) {
   const n = Math.max(0, Number(count) || 0);
   const connected = ai !== "none";
   const name = NAMES[ai] || "Your AI";
@@ -1628,13 +1628,17 @@ function startWords({ ai, hello, count, setup, first }) {
     heading = name + " remembers " + n.toLocaleString("en-US") + " " + (n === 1 ? "thing" : "things") + " about you";
   else if (!connected)
     heading = "Your memory is ready";
+  else if (called === true)
+    heading = name + " is connected";
   else
     heading = name + " is ready to remember you";
   const button = !connected ? { label: "Connect your AI", href: "/account" } : OPEN[ai] ? { label: "Open " + name, href: OPEN[ai] } : null;
   const line = !connected ? n > 0 ? first === true ? "Connect it to keep going." : "Connect it again to keep going." : "Connect it to your AI to start." : null;
-  const hint = !connected || button === null ? null : n > 0 ? "Try asking: “What do you remember about me?”" : "Say hi, and tell it something about you.";
+  const talked = called === true;
+  const hint = !connected || button === null ? null : n > 0 ? "Try asking: “What do you remember about me?”" : talked ? "Nothing kept yet. Tell it something about you, or say “remember this”." : "Say hi, and tell it something about you.";
   const finish = connected && setup === true ? { label: "A few steps left to finish setup →", href: "/account" } : null;
-  return { eyebrow: hello && connected ? "Welcome! Your memory is connected." : null, heading, line, button, hint, finish };
+  const eyebrow = hello && connected ? "Welcome! Your memory is connected." : already === true ? "You're already signed in, so this is your account." : null;
+  return { eyebrow, heading, line, button, hint, finish };
 }
 function aiTag() {
   return meta("counterparts-ai");
@@ -1669,7 +1673,7 @@ function mount4() {
 }
 function paint6({ count, newest }) {
   const ai = meta("counterparts-ai");
-  const w = startWords({ ai, hello: meta("counterparts-welcome") === "hello", count, setup: meta("counterparts-setup") === "unfinished", first: meta("counterparts-connect") === "first" });
+  const w = startWords({ ai, hello: meta("counterparts-welcome") === "hello", count, setup: meta("counterparts-setup") === "unfinished", first: meta("counterparts-connect") === "first", called: meta("counterparts-called") === "yes", already: meta("counterparts-arrival") === "signed-in" });
   byId("ws-finish-link").textContent = w.finish ? w.finish.label : "";
   byId("ws-finish").hidden = !w.finish;
   text("ws-eyebrow", w.eyebrow);

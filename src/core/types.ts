@@ -101,12 +101,36 @@ export const SECOND_HAND_META_KEY = "secondHand";
 export const WRITTEN_UP_BY_META_KEY = "writtenUpBy";
 
 /**
+ * RELAYS POINT HOME (S2, 2026-12-20): a memory written from what another
+ * session passed on carries the original's id, and the session that relayed
+ * it, in meta (no store-format change). The two are linked "same as" at birth
+ * (`Store#linkSame`). Who SAID it stays the writer's `saidBy`, as sent.
+ */
+export const RELAYED_FROM_META_KEY = "relayedFrom";
+export const RELAYED_BY_META_KEY = "relayedBy";
+
+/**
  * WHAT WOULD SETTLE AN OPEN ITEM (2026-10-27, S1; Ames's idea, lightly held):
  * a short phrase beside `unresolved: true` ("the landlord replies"), written by `mint.ts`. "Still open" shows it; the nightly reflection
  * is handed it, so it can close an item whose trigger plainly happened.
  * Absent: no trigger named.
  */
 export const SETTLES_WHEN_META_KEY = "settlesWhen";
+
+/**
+ * WHAT A RULE OR FACT HOLDS UNTIL (FL3, 2026-12-16, lightly held): the same
+ * phrase as `settlesWhen`, sent on a memory that is NOT open, so it names when
+ * this memory stops being true rather than what would close it. Its own key:
+ * readers treat any `settlesWhen` as an open item (`prospective/index.ts`).
+ * Written by `mint.ts` only while `remember/tunables.ts#HOLDS_UNTIL` is on.
+ */
+export const HOLDS_UNTIL_META_KEY = "holdsUntil";
+
+/** A memory's holds-until, read off its meta: the phrase, or null. */
+export function holdsUntilOf(meta: Readonly<Record<string, unknown>>): string | null {
+  const v = meta[HOLDS_UNTIL_META_KEY];
+  return typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
+}
 
 /**
  * A phrase kept to `max` CODE POINTS (review of #665: an emoji is never split),

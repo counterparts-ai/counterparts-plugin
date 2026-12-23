@@ -1,4 +1,6 @@
 /** `Counterpart` at a boundary: the session's end, the contiguity pass, re-briefing and the wake's refresh, and the records the sleep cycle and the briefing file (bodies moved out of `counterpart.ts`, 2026-10-11; the class keeps a delegate for each). */
+import { sameLinkSweep } from "./same-links.js";
+import type { SameLinkInput } from "./sleep/links.js";
 import { laneHeld } from "./owner-waits.js";
 import { planContiguity, planAtWrite, pairKey } from "./associate/index.js";
 import type { PairDelta, FlushReport } from "./associate/index.js";
@@ -188,6 +190,9 @@ export async function sessionEnd(cp: Counterpart, input: SessionEndInput = {}): 
         // The twin cards #578 stopped, merged once per store before the tally
         // (2026-10-22): one name, one live card, so the tally reads it held.
         cp.schemas.mergeTwinCards(b.day, { dryRun: !b.apply });
+        // The cards named by a title alone ("Mrs"), retired before the tally, so
+        // nothing stands in the way of a card for each person (2026-12-22).
+        cp.schemas.retireTitleCards(b.day, { dryRun: !b.apply });
         const names = cp.schemas.birthsFromNames(b.day, { dryRun: !b.apply, limit: b.budget });
         const topics = cp.schemas.birthsFromTags(b.day, { dryRun: !b.apply, limit: SCHEMAS_TUNABLES.TOPIC_BIRTHS_PER_NIGHT });
         const refused = { ...names.refused };
@@ -211,6 +216,10 @@ export async function sessionEnd(cp: Counterpart, input: SessionEndInput = {}): 
       // The night closes an open item a later release shows done (2026-11-07,
       // SO1 step 1), and lists what it won't close as "may be done".
       close: (i) => openCloseSweep(cp.store, i),
+      // One thing told twice is linked "same as", never merged (S2, 2026-12-20);
+      // the judge off (no opinions are handed in). A host that set links off
+      // (hosted, unless `HOSTED_SAME_LINKS=1`) skips the whole phase.
+      ...(cp.sameLinksOn ? { links: (i: SameLinkInput) => sameLinkSweep(cp.store, i) } : {}),
       date,
       ...(composeBudget === null ? {} : { budgetBytes: composeBudget }),
       onEvent: (e) => cp["relay"]("sleep", e),
@@ -672,7 +681,9 @@ export function republish(
   // A REMOVAL'S REPUBLISH (WS1) may come from a process no host told a
   // ceiling (the chat's delete, the console's removal): the ceiling the
   // published bundle was composed under is the one it is republished to.
-  const budgetBytes = input.budgetBytes ?? cp["reportedBudget"] ?? (triggers.includes("removal") ? (wakeShown(cp.store)?.ceiling ?? null) : null);
+  // So may a DAY'S CATCH-UP (GAUNTLET-R4, `Counterpart#catchUpDay`): a store whose wake has no budget of its own
+  // (hosted) renders today's bundle in the room yesterday's was composed in.
+  const budgetBytes = input.budgetBytes ?? cp["reportedBudget"] ?? (triggers.includes("removal") || triggers.includes("day") ? (wakeShown(cp.store)?.ceiling ?? null) : null);
   if (input.budgetBytes !== undefined) cp["reportedBudget"] = input.budgetBytes;
   const day = cp.store.livedDay();
   if (budgetBytes === null) {

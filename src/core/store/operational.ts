@@ -690,8 +690,9 @@ export const DDL: readonly string[] = [
   // a merge, a citation. Reverse provenance, so a source can find what was
   // made of it without scanning every meta bag (`meaning.ts` does today).
   // Ids and a lived day only. Not foreign-keyed, like `contradictions`: the
-  // owner's removal deletes a removed memory's rows itself. Nothing writes
-  // it yet.
+  // owner's removal deletes a removed memory's rows itself. Its one writer so
+  // far is the "same as" link (S2, 2026-12-20: `how` `same:relay` or
+  // `same:night`, `Store#linkSame`); no provenance row is written yet.
   `CREATE TABLE IF NOT EXISTS derivations (
      child  TEXT NOT NULL,
      parent TEXT NOT NULL,
@@ -3185,13 +3186,11 @@ export function eraClaimOf(
 }
 
 /**
- * THE OWNER'S OWN, BY THE ROW'S FIELDS — one rule, read by the era's exempt
- * (below) and by recall's owner-preference test (`recall/owner-preference.ts`,
- * LT3-D and LT3-P, 2026-12-01): in the core (`promoted_identity`), `protected`,
- * about the owner or us, or said by the owner. A field a row does not carry
- * reads as not set.
+ * THE OWNER'S OWN, BY THE ROW'S FIELDS — read by the era's exempt (below): in
+ * the core (`promoted_identity`), `protected`, about the owner or us, or said
+ * by the owner. A field a row does not carry reads as not set.
  */
-export function ownerKeptRow(row: {
+function ownerKeptRow(row: {
   readonly about?: string | null;
   readonly said_by?: string | null;
   readonly promoted_identity?: number | null;

@@ -13,7 +13,6 @@ import {
   NO_PAGE_VERSION,
   SELF_TUNABLES,
   STORY_RESERVE_FIRST_CUT,
-  pageCraftRule,
   pageFormOf,
   pageSections,
   pageTooLargeDetail,
@@ -168,6 +167,12 @@ export function dreamTool(server: McpServer, args: Record<string, unknown>): Too
       }
       case "begin": {
         if (offWithoutNight()) return refused("dreaming-off", DREAMING_OFF_REFUSAL);
+        // A NAMELESS BEGIN BESIDE A DREAM UNDER WAY (GAUNTLET-R4): bound to tonight's claim, it would take over the
+        // claim's open dream — resume it, or close one that has made no change yet — as only that run may. A second
+        // chat asked to dream while the night runs elsewhere gets this, as a named one gets `dreaming-now`.
+        if (server["callBoundBy"] === "night-claim" && dreams.busyIn(session)) {
+          return refused("dreaming-now", "Tonight's dream is under way already. If it is this conversation's, carry on with its dream id; otherwise leave it to finish.");
+        }
         const model = readSession(server["registryDir"], session)?.model;
         // THE RUN MOVED PAST THE WRITER (review of #271): an open claim this
         // session still holds is answered `nothing-to-say` here, when the
@@ -976,11 +981,13 @@ export function selfPageTool(server: McpServer, args: Record<string, unknown>): 
       ...toldAnswer,
       ...notReadAnswer,
       detail: PAGE_REFUSAL_DETAIL[written.reason] ?? "The page was not written.",
-      // THE CRAFT RULE AT THE CUT (D-CRAFT, 2026-12-04): on a full page the
-      // writer decides what leaves at this refusal, not in the block it read
-      // first. Day's end on an own-form store hears the same rule again here,
-      // word for word and no wider (`stories.ts#pageCraftRule`).
-      ...(written.reason === "past-room" && common.by === "writer" && pageFormOf(server.counterpart.store) === "own" ? { beforeYouCut: firstCutToo(server, pageCraftRule("`setDown`")) } : {}),
+      // THE FIRST CUT AT THE REFUSAL (A, review of #946): the night the story
+      // reserve's base is taken, day's end hears where to cut first here too.
+      // The craft rule that rode this field (D-CRAFT, #941) was dropped
+      // 2026-12-19 by its CHECK-AFTER rule: nothing moved to a skill after a refusal.
+      ...(written.reason === "past-room" && common.by === "writer" && pageFormOf(server.counterpart.store) === "own"
+        ? firstCutAtRefusal(server)
+        : {}),
     });
   }
   return server["result"](
@@ -1305,6 +1312,9 @@ export function selfPageRead(server: McpServer): ToolResult {
  * session and must not start being refused for lack of one.
  */
 export function bindForPageWriter(server: McpServer, claimed: unknown): string | null {
+  // THE REMOTE DOOR'S NIGHT (GAUNTLET-R4): a page write naming no session, bound to the session holding today's
+  // night while day's end holds its claim (`server.ts#nightClaimSession`), is that night's, as if it had named it.
+  if ((typeof claimed !== "string" || claimed.length === 0) && server["callBoundBy"] === "night-claim") return server.session;
   if (typeof claimed !== "string" || claimed.length === 0) return null;
   if (server.session !== null) return server.session === claimed ? claimed : null;
   // CORROBORATE WITHOUT BINDING (S2 review, MINOR-3). The first version called
@@ -1535,14 +1545,15 @@ function recordNightLists(server: McpServer, tool: string, phase: string, receiv
 /**
  * THE FIRST CUT AT THE REFUSAL (A, review of #946): the night the story
  * reserve's base is taken, the refusal day's end chooses its cuts at says where
- * to cut first, as its block did. The reserve off, or not newly held: the rule alone.
+ * to cut first, as its block did. The reserve off, or not newly held: nothing.
+ * (Until 2026-12-19 this rode on the craft rule, D-CRAFT, now dropped.)
  */
-function firstCutToo(server: McpServer, rule: string): string {
+function firstCutAtRefusal(server: McpServer): { beforeYouCut?: string } {
   try {
     const r = server.counterpart.self.storyReserve();
-    return r !== null && r.first && r.held > 0 ? `${rule} ${STORY_RESERVE_FIRST_CUT}` : rule;
+    return r !== null && r.first && r.held > 0 ? { beforeYouCut: STORY_RESERVE_FIRST_CUT } : {};
   } catch {
-    return rule;
+    return {};
   }
 }
 

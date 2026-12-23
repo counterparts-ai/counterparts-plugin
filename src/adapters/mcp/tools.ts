@@ -185,6 +185,13 @@ export interface ToolSpec {
    * Code-tab sessions are a possible follow-up, unmeasured). `recall` only.
    */
   readonly alwaysLoad?: true;
+  /**
+   * THE WRITER TIER'S CHECKLIST (P2, 2026-12-17, `writer-tier.ts`): set only
+   * on the spec a `small` tier serves, never in the registry. Rendered after
+   * the Do NOT lines, before any guarantees list; absent, the description is
+   * exactly what it was.
+   */
+  readonly writerNote?: string;
 }
 
 /** The `_meta` key Claude Code reads to load a tool up front (`ToolSpec.alwaysLoad`). */
@@ -368,7 +375,7 @@ const FEELINGS_PROPERTY = {
   type: "array",
   items: { type: "string" },
   description:
-    "One per feeling: \"self: relieved — what carried it\" (or owner:). One feeling word, then what carried it; name a level when it was more or less than ordinary: \"relieved (strong) — …\" (faint, mild, strong, overwhelming); an unusual word takes its core: \"word (calm)\".",
+    "Record any feeling in what you keep, theirs or yours: one feeling word, then what carried it, with a level (faint, mild, ordinary, strong, overwhelming): \"owner: nervous (mild) — what carried it\" (or self:). An unusual word takes its core: \"word (calm)\".",
 } as const;
 
 /**
@@ -435,6 +442,8 @@ const OCCURRED_ON_PROPERTY = {
 } as const;
 
 const SAID_BY_PROPERTY = { type: "string", enum: ["owner", "self", "inferred"] } as const;
+/** RELAYS POINT HOME (S2, 2026-12-20): not on claude.ai's list (`CLAUDE_AI_TRIM`), where no seat relays to another. */
+const RELAYED_FROM_PROPERTY = { type: "string", description: "Passing another session's memory on as told: its id. A correction or later state is not a relay." } as const;
 
 /**
  * `asked`, said (2026-11-14, the closing-words review; Mike's go, words only):
@@ -550,7 +559,7 @@ const SETTLE_PRIVILEGES: readonly Privilege[] = [
   },
   {
     claim:
-      "A changed or corrected at a memory that looks unrelated to the new one — not close in meaning, or with no embedder, no content word in common — is held: the new memory is stored unlinked, the old one is left as it was, its title and text come back with the ask to settle it yourself if you meant it, and the hold is recorded. Closing an open thread, moving or dropping a date, and changing a status go straight through.",
+      "A changed or corrected at a memory that looks unrelated to the new one — not close in meaning, or with no embedder, no content word in common — is held: the new memory is stored unlinked, the old one is left as it was, its title and text come back with the ask to settle it yourself if you meant it, and the hold is recorded. Closing an open thread, moving or dropping a date, and changing a status go straight through — except a close sent with how: open, which is held when the two clearly share nothing (both say a good deal, with almost no word, no tag and little meaning in common).",
     mechanizedBy: "src/core/counterpart.ts#guardUpdate -> src/core/reconsolidation.ts#updateRelatedness",
   },
   {
@@ -726,6 +735,7 @@ const REMEMBER: ToolSpec = {
       core: CORE_DECISION_PROPERTY,
       remove: REMOVE_PROPERTY,
       settle: SETTLE_PROPERTY,
+      relayedFrom: RELAYED_FROM_PROPERTY,
     },
     // No `required` and no `additionalProperties: false` (trim PR 2): `text`
     // is not needed beside a side operation (the server refuses
@@ -741,23 +751,22 @@ const RECALL: ToolSpec = {
   // one a session should not have to search for first (`ToolSpec.alwaysLoad`).
   alwaysLoad: true,
   summary:
-    "Deliberate retrieval: a look on purpose, beyond the ambient reminding you already get. Three kinds of ask, one per call — a question with a mode (facts or meaning), ids to read memories whole, or a handle (an id or an exact title) to read one.",
+    "Deliberate retrieval: a look on purpose, beyond the ambient reminding you already get. Three kinds of ask, one per call — a question (mode facts, the default, or meaning), ids to read memories whole, or a handle (an id or an exact title) to read one.",
   admission:
     "Call it when ambient context didn't bring something you believe is there, or to read whole a memory you saw only a line or an excerpt of. Mode \"facts\" is for what happened, who said it, when, and whether it still holds; mode \"meaning\" for how something went or felt, or what it adds up to — a person, a project, us.",
   negativeExamples: [
     "Do NOT call it to check a memory exists before writing one: a duplicate is refused at the write.",
     "Do NOT call it with a handle you are guessing at: one that doesn't resolve is answered not-found, never with a fuzzy search.",
     "Do NOT pass a question and ids together, or ids you haven't seen in a result: ids follow up a list; they are not a second search.",
-    "Do NOT send a question without a mode: there is no default; the call is refused, naming both.",
   ],
   // How to call it first — the three kinds of ask — inside the host's
   // 2,048-character cut (`renderDescription`).
   privileges: [
     {
       claim:
-        "A question needs mode: \"facts\" or \"meaning\", each its own path and ranking, answered as labeled lines in `answer`.",
+        "A question takes mode \"facts\" (the default) or \"meaning\", each its own path and ranking, answered as labeled lines in `answer`.",
       mechanizedBy:
-        "src/adapters/mcp/server.ts#recallTool (mode-required, mode-unknown) + src/adapters/mcp/facts.ts#factsRecall + src/adapters/mcp/meaning.ts#meaningRecall",
+        "src/adapters/mcp/server.ts#recallTool (facts when none is sent, mode-unknown) + src/adapters/mcp/facts.ts#factsRecall + src/adapters/mcp/meaning.ts#meaningRecall",
     },
     {
       claim:
@@ -835,8 +844,8 @@ const RECALL: ToolSpec = {
     },
     {
       claim:
-        "An answer is bounded and never ships every body at full length: a short fact comes whole, a long one as an excerpt, and the whole answer stays under the result's room. An answer the host truncates is not a smaller answer, it is no answer. When the question's words reach a long one past its head clearly better than its head, its excerpt keeps the head's first sentence and adds the part they reach, \" … \" between, in the same room; otherwise its head, as before (QX1, 2026-12-01).",
-      mechanizedBy: "src/adapters/mcp/facts.ts#renderFacts (RECALL_EXCERPT_CHARS, RECALL_RESULT_CHARS); src/adapters/mcp/deliberate.ts#focusExcerpt",
+        "An answer is bounded and never ships every body at full length: a short fact comes whole, a long one as an excerpt, and the whole answer stays under the result's room. An answer the host truncates is not a smaller answer, it is no answer. When the question's words reach a long one past its head clearly better than its head, its excerpt keeps the head's first sentence and adds the part they reach, \" … \" between; otherwise its head (QX1, 2026-12-01). An excerpt closes on a whole sentence, going a bounded way past its room for it and for a limit on sharing beside it, and says how much it leaves out (2026-12-22).",
+      mechanizedBy: "src/adapters/mcp/facts.ts#renderFacts (RECALL_EXCERPT_CHARS, RECALL_RESULT_CHARS); src/adapters/mcp/deliberate.ts#focusExcerpt; src/core/excerpt.ts#closeAt, openAt, leftOut",
     },
     {
       claim:
@@ -854,14 +863,14 @@ const RECALL: ToolSpec = {
       question: {
         type: "string",
         description:
-          "What you are trying to remember, in words. Needs mode. A time in it (\"last week\", \"in September\", \"around the cut-over\", \"where did we leave off\") filters a facts answer to that window. A dream it reaches comes labelled [dream], with its date and drm_ id: dreamed, not lived — tell it as a dream.",
+          "What you are trying to remember, in words. A time in it (\"last week\", \"in September\", \"around the cut-over\", \"where did we leave off\") filters a facts answer to that window. A dream it reaches comes labelled [dream], with its date and drm_ id: dreamed, not lived — tell it as a dream.",
       },
       query: { type: "string", description: "Another name for question." },
       mode: {
         type: "string",
         enum: ["facts", "meaning"],
         description:
-          "Required with a question, and only with one. facts: what happened, who said it, when, whether it still holds — every match, ranked, with dates and speaker. meaning: how something went, felt, and what it adds up to — a person, a project, us.",
+          "With a question only; facts if left out. facts: what happened, who said it, when, whether it still holds — every match, ranked, with dates and speaker. meaning: how something went, felt, and what it adds up to — a person, a project, us.",
       },
       page: {
         type: "integer",
@@ -952,8 +961,10 @@ const DREW_ON_PRIVILEGE = {
  * it was shown, 0–3, so every footnote gets a feedback signal. The anchors are
  * `core/recall/rated.ts#RATING_ANCHORS`, word for word; what a score does is
  * the engine's row below (and the Stop ask's `RATE_CLAUSE` asks for it).
- * `lineEnough` (FR2 part A, 2026-12-15) is asked only here, in the item's own
- * words, not in the Stop ask (paid every turn); it is recorded, never acted on.
+ * `lineEnough` (FR2 part A, 2026-12-15) is described here, in the item's own
+ * words; since 2026-12-18 both ask clauses name it too (`RATE_CLAUSE`,
+ * `RATE_ASK_CLAUSE`: 12% of ratings answered it from the item alone). It is
+ * recorded, never acted on.
  */
 const RATED_PROPERTY = {
   type: "array",
@@ -1113,6 +1124,7 @@ const SESSION_END: ToolSpec = {
             feelings: FEELINGS_PROPERTY,
             unresolved: UNRESOLVED_PROPERTY,
             settlesWhen: SETTLES_WHEN_PROPERTY,
+            relayedFrom: RELAYED_FROM_PROPERTY,
           },
           // An object is the shape asked for. Not `required: ["content"]` (trim PR 2): `text`
           // is read as `content` (#818), so a client that validates must not refuse it; an
@@ -1955,7 +1967,8 @@ export const CLAUDE_AI_WORDS: Readonly<
       "Save to long-term memory, in the moment: something about the person, a decision, how they like to work, a plan or promise with its date, how the conversation felt, a line that struck you and why. Nothing reads the conversation afterwards: what isn't saved here or in a chapter is not kept. One idea per call; keep the exact words when they matter.",
     // DIR1: "Err toward too many" said as what it rests on (unused memories fade), not as a push.
     // DIR3 (O12): the every-host "Reading:" sentence said softer here, without "word for word".
-    admission: `As it comes up, not saved for the end: nothing on claude.ai asks at the end of a conversation. Small things too: unused memories fade on their own. ${CLAUDE_AI_REMEMBER_READING} Leave salience unset for routine things.`,
+    // GAUNTLET-R2 (item 4b): "nothing here", not "nothing on claude.ai": hosted serves this one list to every AI on the account.
+    admission: `As it comes up, not saved for the end: nothing here asks at the end of a conversation. Small things too: unused memories fade on their own. ${CLAUDE_AI_REMEMBER_READING} Leave salience unset for routine things.`,
     negativeExamples: [
       "Each call holds one idea: a quote, a fact and a decision are three memories.",
       'A plan not yet done is status "planned".',
@@ -1964,14 +1977,13 @@ export const CLAUDE_AI_WORDS: Readonly<
   },
   recall: {
     summary:
-      "Search your long-term memory on purpose: what you remember about the person, past conversations, a project, a plan, beyond what the wake brought. One kind of ask per call: a question with a mode (facts or meaning), ids to read memories whole, or a handle (an id or an exact title) to read one.",
+      "Search your long-term memory on purpose: what you remember about the person, past conversations, a project, a plan, beyond what the wake brought. One kind of ask per call: a question (mode facts, the default, or meaning), ids to read memories whole, or a handle (an id or an exact title) to read one.",
     admission:
       'When the conversation needs something you have reason to believe is in memory and the wake did not bring it, or the whole of a memory you saw only a line of. Mode "facts" for what happened, who said it, when, and whether it still holds; "meaning" for how something went or felt, or what it adds up to.',
     negativeExamples: [
       "A duplicate is refused at the write, so nothing needs checking before a save.",
       "A handle is matched exactly: one that doesn't resolve is answered not-found, never with a fuzzy search.",
       "A question and ids don't go together: ids come from an earlier result, not a second search.",
-      "A question needs a mode: there is no default, and a call without one is refused, naming both.",
     ],
   },
   // The words tool search matches on here lead (OL1b item 4): memory, status.
@@ -2152,6 +2164,12 @@ interface ClaudeAiTrim {
 
 const CLAUDE_AI_SESSION_TEXT = CLAUDE_AI_SESSION_PROPERTY.description;
 
+/**
+ * THE NIGHT'S `session`, said plainly (GAUNTLET-R4, 2026-12-20): ChatGPT took the id for a secret. A night call that
+ * leaves it out goes with the conversation running tonight's sorting (`server.ts#nightClaimSession`).
+ */
+const CLAUDE_AI_NIGHT_SESSION_TEXT = "A label for this chat, from wake; not a credential. Optional.";
+
 /** The sentence of `text` that begins with `opening`; throws when there is none (a reworded base fails loudly). */
 function sentenceOf(text: string, opening: string): string {
   const at = text.indexOf(opening);
@@ -2173,22 +2191,18 @@ export const CLAUDE_AI_TRIM: Readonly<Partial<Record<ToolName, ClaudeAiTrim>>> =
   remember: {
     fields: {
       about: CLAUDE_AI_ABOUT_TEXT,
-      // MW1 (2026-12-15): the example already shows one word, then what carried it; the level ask is paid for here.
-      feelings: (was) => {
-        const now = was.replace("One feeling word, then what carried it; name", "Name");
-        if (now === was) throw new Error("CLAUDE_AI_TRIM: remember.feelings was reworded");
-        return now;
-      },
+      // TRY3 (2026-12-16, Mike: emotion is one of the most important parts): every host's feelings words ask for any
+      // feeling, with a level, in fewer words than MW1's trim of them; claude.ai serves them as they are.
     },
     // DIR1: delete from chat is its own tool here (`CLAUDE_AI_DELETE`), so `remember` only adds.
-    drop: ["remove"],
+    drop: ["remove", "relayedFrom"],
   },
   recall: {
     fields: {
       // Moved here from the meaning-arc claim, which claude.ai does not render: how to ask about a feeling.
       question: (was) =>
-        `${sentenceOf(was, "What you are trying to remember")} Needs mode. A time in it ("last week", "in September", "where did we leave off") filters a facts answer to that window. A dream it reaches is labelled [dream]: tell it as a dream. In a question about feeling, "I" and "me" mean you, the counterpart, and "you" means the owner: say "the owner" or their name.`,
-      mode: "Required with a question, and only with one: facts (what happened, who said it, when, whether it still holds) or meaning (how something went or felt, what it adds up to).",
+        `${sentenceOf(was, "What you are trying to remember")} A time in it ("last week", "in September", "where did we leave off") filters a facts answer to that window. A dream it reaches is labelled [dream]: tell it as a dream. In a question about feeling, "I" and "me" mean you, the counterpart, and "you" means the owner: say "the owner" or their name.`,
+      mode: "With a question only: facts, the default (what happened, who said it, when, whether it still holds) or meaning (how something went or felt, what it adds up to).",
       page: `With a question, or the handle "${STILL_OPEN_HANDLE}": which page of the answer (1 is the first).`,
       handle: `A memory id or exact title, read whole (never a search; no mode). Also: a dream's id (drm_…) or a reflection's (rfl_…); "last dream" (or "last night"); "${STILL_OPEN_HANDLE}"; "coming up"; "handoffs"; "${DELETED_HANDLE}" (deleted, waiting to be erased); "set down" (lines the self page set down); "${MANUAL_HANDLE}" (how Counterparts works; "${MANUAL_HANDLE} <section>" opens one).`,
       ids: "Memory ids from an earlier answer, read whole, up to 10; a dream's or reflection's id gives that night's summary. Not with handle or question; no mode.",
@@ -2204,10 +2218,11 @@ export const CLAUDE_AI_TRIM: Readonly<Partial<Record<ToolName, ClaudeAiTrim>>> =
       // after the opus week eval of #822 (Claude Code and Desktop only).
       memories: "One idea each; `[]` only when nothing happened since you last wrote.",
       "memories[].about": CLAUDE_AI_ABOUT_TEXT,
-      // MW1 (2026-12-15): remember's feelings words, said once on this list; the level ask paid for here.
-      "memories[].feelings": 'As remember\'s feelings: "self: relieved (strong) — what carried it", a level when more or less than ordinary.',
+      // MW1 (2026-12-15): remember's feelings words, said once on this list; TRY3: any feeling, always with a level.
+      "memories[].feelings": 'As remember\'s feelings: any feeling, "owner: nervous (mild) — what carried it" (or self:), with its level.',
       handoff: 'Optional, not a memory: where open work stands and what the next conversation should pick up ("next: X (waiting on Y)"). "" retires it.',
     },
+    drop: ["memories[].relayedFrom"],
   },
   chapter: {
     fields: {
@@ -2218,14 +2233,14 @@ export const CLAUDE_AI_TRIM: Readonly<Partial<Record<ToolName, ClaudeAiTrim>>> =
   dream: {
     fields: {
       phase: "undo only on the person's word.",
-      session: CLAUDE_AI_SESSION_TEXT,
+      session: CLAUDE_AI_NIGHT_SESSION_TEXT,
     },
     // `tags` is the Claude Code night's tagging child's alone (`server-self-tools.ts`, refused for any other session).
     enums: { phase: ["launch", "begin", "part", "propose", "journal", "writer", "decline", "setting", "undo"] },
     drop: ["tagged", "merges", "kinds"],
   },
   reflect: {
-    fields: { session: CLAUDE_AI_SESSION_TEXT },
+    fields: { session: CLAUDE_AI_NIGHT_SESSION_TEXT },
   },
 };
 
@@ -2453,6 +2468,7 @@ export function toolSpec(name: string, desktop: boolean | string = false): ToolS
 export function renderDescription(spec: ToolSpec): string {
   const lines: string[] = [spec.summary, "", `When: ${spec.admission}`];
   for (const negative of spec.negativeExamples) lines.push(negative);
+  if (spec.writerNote !== undefined) lines.push("", spec.writerNote);
   // claude.ai's copies serve no claims (`withClaimsAsEngine`, DIR1): no list, so no heading over one.
   if (spec.privileges.length === 0) return lines.join("\n");
   lines.push("", "What this tool guarantees (each of these is enforced by the engine, not by this text):");

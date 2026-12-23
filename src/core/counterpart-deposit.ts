@@ -4,6 +4,7 @@ import { mintProposal, NOT_CARRIED_REMIND_META, settlesWhenOf, THREAD_MOVED_TO_M
 import { nightClosedOf, reopenNightClosed } from "./open-close.js";
 import type { MintResult } from "./mint.js";
 import { screenTags } from "./tag-screen.js";
+import { lineOf } from "./fit/index.js";
 import { cueModeOf, recurrenceOf, DATE_FROM_META, DATE_LINEAGE_MAX, DATE_MOVED_TO_META, QUIETED_SAID_BY_META } from "./prospective/index.js";
 import { OCCURRENCE_OF_META } from "./store/index.js";
 import { errCode, OWN_PLUMBING_META_KEY, ownPlumbingCue, prepareProposal, settleProposal } from "./remember/index.js";
@@ -12,7 +13,11 @@ import {
   settleMovedReminder,
   expireUnanswerableSlots,
   detectSlot,
+  detectRetelling,
   proposeSlot,
+  settle as settlePair,
+  RETELL_SOURCE,
+  closeSameness,
   updateRelatedness,
   guardBar,
   heldView,
@@ -27,6 +32,9 @@ import { ownerNames } from "./sleep/index.js";
 import { isBeliefRow } from "./recall/index.js";
 import { headOf } from "./recall/standing.js";
 import { noteCloseHintTaken } from "./close-hint.js";
+import { holdsUntilOf } from "./types.js";
+import { relayHolds, sameMemoryOf } from "./same-links.js";
+import { TUNABLES as REMEMBER_TUNABLES } from "./remember/tunables.js";
 import { namedOtherDays } from "./date-hint.js";
 import { READER_US_META_KEY, isCounterpartIdentityRow, isReaderHostRow, readerSelfOfRow, readerUsOfMeta, readerUsOfRow } from "./reader-note.js";
 import { PLAN_STATUSES, statusOf, inheritFrom, occurredOnOf, saidByOf } from "./store/index.js";
@@ -159,6 +167,13 @@ export function recordDeposit(
   }
 }
 
+/** What the secrets gate took out, by family, from its own record: never a second scan, never a value. */
+function redactedOf(result: SubmitResult): { redacted?: readonly string[] } {
+  const secrets = result.records.find((r) => r.gate === "secrets");
+  const families = secrets !== undefined && secrets.gate === "secrets" ? [...new Set(secrets.findings.map((f) => f.family))] : [];
+  return families.length === 0 ? {} : { redacted: families };
+}
+
 /**
  * The authored path, end to end: intake → the encode battery (per proposal,
  * via `bridge.batteryGate()`) → `updates:` resolution against the real store →
@@ -179,6 +194,21 @@ export async function deposit(
     covers: [],
   });
 
+  // SAID AGAIN AFTER A DELETE (1c, 2026-12-16): a prior whose memory the
+  // person deleted (held, or erased) is no repeat, for an awake write. A
+  // write-up or the night's catch-up still treats those words as said: a
+  // batch retelling an old transcript is not the person saying it again, and
+  // a night must never bring back what they erased. Built once, on the first
+  // matching prior, from the deny side (`deniedIds` → the row's `origin_ref`:
+  // an erase keeps lineage). Only an id actually denied frees its proposal: a
+  // row that is not there (a mint that failed) still reads as a repeat.
+  const awakeWrite = ctx.writeUp === undefined && ctx.night !== true;
+  let deleted: ReadonlySet<string> | null = null;
+  const deletedPrior = (proposalId: string): boolean => {
+    if (!awakeWrite) return false;
+    deleted ??= deletedProposals(cp);
+    return deleted.has(proposalId);
+  };
   const submit: SubmitContext = {
     session: ctx.session,
     scope: ctx.scope,
@@ -190,7 +220,7 @@ export async function deposit(
     // A READER'S NOTE NEVER BLOCKS THE COUNTERPART'S OWN WRITE (option B,
     // 2026-11-10): the same words from the counterpart's host land as its own.
     // The other way round (a reader repeating the counterpart) stays a repeat.
-    ...(ctx.host === undefined ? { repeats: (prior: { id: string }) => !mintedReaderNote(cp, prior.id) } : {}),
+    repeats: (prior: { id: string }) => !deletedPrior(prior.id) && (ctx.host !== undefined || !mintedReaderNote(cp, prior.id)),
   };
   // The claim waits for the memory (`settleProposal`, below the mint).
   const result = await prepareProposal(cp.spans, draft, submit);
@@ -215,7 +245,7 @@ export async function deposit(
       malformed: result.malformed,
     });
     cp["recordDeposit"](result, ctx, source, null);
-    return { ...none(reason, result.gate), malformed: result.malformed };
+    return { ...none(reason, result.gate), malformed: result.malformed, ...redactedOf(result) };
   }
 
   // THE UPDATE GUARD (2026-10-09), before anything reads the address: a
@@ -230,8 +260,11 @@ export async function deposit(
   const held = readerHeld === null ? await cp["guardUpdate"](result.proposal, ctx) : null;
   let carry = cp["carryReminder"](held === null && readerHeld === null ? result.proposal : withoutUpdates(result.proposal), ctx.facts?.status ?? null, ctx.at ?? null);
   // v12: the writer's three fields, a revision's carried over where unsent.
-  // A plan status is dropped by a close in words only at a DATED memory (its reminder, or a repeat's occurrence).
-  const carried = cp["carryFacts"](carry.proposal, ctx.facts, carry.from !== null || carry.occurrence !== undefined);
+  // A plan status is dropped by a close in words at a DATED memory (its reminder, or a repeat's occurrence),
+  // or at an OPEN ITEM, dated or not (W1, 2026-12-20): there the flag can only close it.
+  const targetDated = carry.from !== null || carry.occurrence !== undefined;
+  const closesInWords = closesInWordsAt(cp, carry.proposal, targetDated);
+  const carried = cp["carryFacts"](carry.proposal, ctx.facts, targetDated || closesInWords);
   // A READER HOST NEVER WRITES `said_by = self` (CX2 fix round, `reader-note.ts`):
   // in this store `self` is the counterpart, so not even one a revision would carry.
   const facts = carried !== null && ctx.host !== undefined && carried.saidBy === "self" ? { ...carried, saidBy: null } : carried;
@@ -256,7 +289,15 @@ export async function deposit(
   // A MOVED occurrence (2026-12-04) closes nothing for the title: the one-off
   // on the new day is the reminder, this once, and keeps its words.
   // A date left behind because the words name another day is no close (DB4): the title carries.
-  const closes = (carry.from !== null && carry.proposal.eventDate === null && carry.namedOther === undefined) || (carry.occurrence !== undefined && carry.occurrence.movedTo === undefined) || ctx.facts?.status === "done";
+  // A close in words with no status sent (W1, 2026-12-20) closes too, where
+  // it drops a plan status (a dated memory, or an open item dated or not):
+  // "X waits on Y" on the memory that says "Done: X" reads as still waiting.
+  // A status sent beside the flag is the writer's word.
+  const closes =
+    (carry.from !== null && carry.proposal.eventDate === null && carry.namedOther === undefined) ||
+    (carry.occurrence !== undefined && carry.occurrence.movedTo === undefined) ||
+    ctx.facts?.status === "done" ||
+    (closesInWords && (ctx.facts?.status === undefined || ctx.facts.status === null));
   const titled = carryTitle(cp, withFacts, closes);
   const titledProposal: Proposal = titled.carried === undefined ? withFacts : { ...withFacts, title: titled.carried.title };
   // v14, lane B: its tags, a revision's carried over when none were sent.
@@ -273,7 +314,15 @@ export async function deposit(
   const threaded: Proposal = threadCarry === null ? tagged : threadCarry.proposal;
   // What would settle it, a carried-on thread's kept when none was sent (S1).
   const settles = carrySettles(cp, threaded);
-  const minting: Proposal = settles === null ? threaded : { ...threaded, settlesWhen: settles };
+  const settled: Proposal = settles === null ? threaded : { ...threaded, settlesWhen: settles };
+  // NO HOLDS-UNTIL ON A CLOSE (FL3, review of #1022, F4): a write that is not
+  // open but revises an open item (carried closed, or closed by
+  // `unresolved: false`) or says `done` would keep the item's trigger as what
+  // it holds until. The phrase is the item's, not a condition on this memory.
+  const closesItem = !settled.unresolved && typeof settled.settlesWhen === "string" && (ctx.facts?.status === "done" || threadCarry !== null || revisesOpen(cp, settled));
+  const { settlesWhen: _itemTrigger, ...unheld } = settled;
+  void _itemTrigger;
+  const minting: Proposal = closesItem ? unheld : settled;
   // What it is about, a revision's carried over when none was sent (2026-10-11).
   const carriedAbout = cp["carryAbout"](carry.proposal, ctx.about);
   // THIS SYSTEM'S OWN PLUMBING (2026-11-04, TC1): a subject that is a refused
@@ -332,6 +381,7 @@ export async function deposit(
       ...(ctx.host === undefined ? {} : { host: ctx.host }),
       ...(readerSelf === undefined ? {} : { readerSelf }),
       ...(readerMeta === undefined ? {} : { readerMeta }),
+      ...(ctx.relayedFrom === undefined ? {} : { relayed: { from: ctx.relayedFrom, by: ctx.session } }),
       onEvent: (name, data) => cp["emit"](name, undefined, data),
     });
   } catch (err) {
@@ -350,6 +400,21 @@ export async function deposit(
   // row costs a repeat a twin, which sleep folds; the memory stands either way.
   const claimed = settleProposal(cp.spans, result, submit);
   if (!claimed.accepted) cp["emit"]("counterpart.deposit.ledger.failed", mint.id, { source });
+  // RELAYS POINT HOME (S2): the relay and its original, linked "same as" at
+  // birth, so the night has nothing to find. Both stay; recall shows both.
+  // Only when it IS the same thing (`same-links.ts#relayHolds`): a correction
+  // or a later state sent as a relay keeps `relayedFrom` as where it came
+  // from, is not linked, and the retelling and the slot detector read it as
+  // any write (review of #1068).
+  // A host with links off (hosted, by default) keeps the provenance meta only.
+  const relay = ctx.relayedFrom === undefined || !cp.sameLinksOn ? null : relayCheck(cp, mint.id, ctx.relayedFrom);
+  if (relay !== null && relay.link && !cp.observer) {
+    try {
+      cp.store.linkSame(mint.id, relay.from, "relay");
+    } catch (err) {
+      cp["emit"]("counterpart.deposit.relay-link.failed", mint.id, { error: errCode(err) });
+    }
+  }
   const proposal: Proposal = { ...minting2, covers: result.proposal.covers };
   // BEFORE the revision dispatch: a current-state target is superseded there,
   // and the date must leave the row while it is still the live one.
@@ -405,6 +470,16 @@ export async function deposit(
   // never corrects one at once.
   const awake = ctx.writeUp === undefined && ctx.night !== true;
   const revision = occurrence !== null ? null : cp["applyDeclaredRevision"](proposal, mint, source, ctx.session, awake);
+  // A RULE OR FACT REVISED AFTER A WRITE SAID IT MAY NO LONGER HOLD (FL3,
+  // `close-hint.ts#holdsHints`): counted, as a close after a close hint is.
+  const revisedId = revision?.targetId ?? null;
+  if (revisedId !== null && !cp.observer && REMEMBER_TUNABLES.HOLDS_UNTIL) {
+    try {
+      if (holdsUntilOf(cp.store.readProse(revisedId).meta) !== null) noteCloseHintTaken(cp.store, revisedId, mint.id, "holds");
+    } catch {
+      /* bookkeeping only */
+    }
+  }
   // THE MEMORY THE REMINDER LEFT STEPS BACK (2026-10-11, Group 2b; review 07
   // §4.3): after the declared revision, so the writer's own settle (its
   // `how`, its words) comes first; a row of its own only when the two are not
@@ -421,7 +496,28 @@ export async function deposit(
   // THE SLOT DETECTOR (2026-10-11, Group 2), after the declared revision:
   // what the writer named is settled first, then arithmetic reads whether
   // this is the newer state of something it did not name.
-  const slot = cp["proposeSlotFor"](mint.id, proposal, ctx.session, ctx.siblings ?? []);
+  // A RETELLING (C1, 2026-12-16), after the declared revision and before the
+  // slot detector: the same thing said again is settled `changed` at once,
+  // by the engine, through the one door, so every guard holds and it can be
+  // undone. Nothing the write already settled or held is read again.
+  // What it is about as the door will mark it (the sent mark is written after
+  // the deposit, `recordAbout`), so "same about" reads the mark it will have.
+  const markedAbout = about !== null ? about.about : sentAbout === undefined || sentAbout === null || (readerOwn && (sentAbout === "me" || sentAbout === "us")) ? null : sentAbout;
+  const retold = retellFor(cp, mint.id, proposal, ctx, markedAbout, [
+    proposal.updates?.resolved,
+    mint.updates,
+    revision?.targetId,
+    held?.over,
+    readerHeld?.over,
+    carry.from,
+    reminder?.from,
+    // A RELAY of the memory it names (S2) is that memory told again, linked "same as":
+    // never settled over it, or over any other telling already linked to it, as a later
+    // state, by the retelling or the slot detector.
+    ...(relay !== null && relay.link ? relay.family : []),
+  ]);
+  const notLater = relay !== null && relay.link ? [...(ctx.siblings ?? []), ...relay.family] : (ctx.siblings ?? []);
+  const slot = cp["proposeSlotFor"](mint.id, proposal, ctx.session, retold === null ? notLater : [...notLater, retold.over]);
   // THE WAKE IS BEHIND EVERY ACCEPTED MEMORY (2026-10-10), whatever door it
   // came through. Only `session_end` marked it before, so a `note` — the
   // most common write mid-session — left Still open, Nearby and Arriving as
@@ -437,6 +533,7 @@ export async function deposit(
     mint,
     gate: null,
     covers: proposal.covers,
+    ...redactedOf(result),
     ...(reminder === null ? {} : { reminder }),
     ...(occurrence === null ? {} : { occurrence }),
     ...(revision === null ? {} : { revision }),
@@ -448,12 +545,50 @@ export async function deposit(
     ...(titled.carried === undefined ? {} : { titleCarried: titled.carried }),
     ...(titled.asked ? { titleAsked: true as const } : {}),
     ...(slot === null ? {} : { slot }),
+    ...(retold === null ? {} : { retold }),
+    ...(relay === null ? {} : { relay: { linked: relay.link, why: relay.why } }),
     ...(plumbing === null ? {} : { ownPlumbing: { cue: plumbing.cue, dropped: plumbing.dropped, aboutRefused: plumbing.aboutRefused } }),
     ...(readerSelf === undefined ? {} : { readerSelf }),
     ...(readerUs === undefined ? {} : { readerUs }),
     ...(readerHeld === null ? {} : { readerHeld }),
     ...(quieted ? { remindQuieted: true as const } : {}),
   };
+}
+
+/**
+ * THE RETELLING, SETTLED (C1): the older memory this one says again, settled
+ * `changed` under it by the detector, or null. Skips what the write itself
+ * touched (`touched`) and its siblings. A refused settle (a guard) is no
+ * retelling: the result says nothing and the neighbours show the pair as
+ * before. Never throws.
+ */
+function retellFor(cp: Counterpart, id: string, p: Proposal, ctx: SessionEndDepositContext, about: string | null, touched: readonly (string | null | undefined)[]): NonNullable<DepositResult["retold"]> | null {
+  if (cp.observer) return null;
+  try {
+    const exclude = [...touched.filter((x): x is string => typeof x === "string"), ...(ctx.siblings ?? [])];
+    const found = detectRetelling(cp.store, { id, exclude, session: ctx.session, about });
+    if (found === null) return null;
+    const out = settlePair(
+      cp.store,
+      {
+        holds: id,
+        over: found.over,
+        how: "changed",
+        actor: "detector",
+        actorId: ctx.session,
+        why: `retold: near-copy (cos ${String(found.cosine)}, words ${String(found.words)})`,
+        day: p.day,
+        ...(ctx.host === undefined ? {} : { readerHost: true }),
+      },
+      { source: RETELL_SOURCE, retarget: cp["retargetLinks"] },
+    );
+    if (!out.ok || out.how !== "changed") return null;
+    const row = cp.store.row(found.over);
+    const title = row === undefined ? null : (row.title ?? lineOf({ body: row.body }));
+    return { pair: out.pair, over: found.over, title, cosine: found.cosine };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -546,6 +681,24 @@ function readerIdentityTarget(cp: Counterpart, p: Proposal): { over: string; abo
   } catch {
     return null;
   }
+}
+
+/**
+ * The proposals whose memory the person deleted (1c): every denied id (held,
+ * or erased: the tombstone keeps `origin_ref`) to the proposal that minted
+ * it. Never throws: unreadable reads as empty, so the words stay a repeat.
+ */
+function deletedProposals(cp: Counterpart): ReadonlySet<string> {
+  const out = new Set<string>();
+  try {
+    for (const id of cp.store.deniedIds()) {
+      const ref = cp.store.row(id)?.origin_ref ?? null;
+      if (ref !== null) out.add(ref);
+    }
+  } catch {
+    out.clear();
+  }
+  return out;
 }
 
 /** Did this proposal mint a reader host's own note (`reader-note.ts`)? Never throws: unknown reads as no. */
@@ -652,7 +805,8 @@ export function proposeSlotFor(cp: Counterpart, id: string, p: Proposal, session
  * Only where the write would move the old memory on its word alone:
  *
  *   - an AUTHOR's `how` of `changed` (said or defaulted) or `corrected` —
- *     `open` moves nothing and stays as it was, and a sweep sends no `how`;
+ *     `open` moves nothing and stays as it was (except a close of an open
+ *     item, `guardOpenClose`, #245), and a sweep sends no `how`;
  *   - at an address the author DECLARED and the store resolved — a content
  *     match is the engine's own reading, already held to a score floor and a
  *     margin (`remember/updates.ts`);
@@ -667,6 +821,7 @@ export function proposeSlotFor(cp: Counterpart, id: string, p: Proposal, session
  */
 export async function guardUpdate(cp: Counterpart, p: Proposal, ctx: DepositContext): Promise<HeldUpdate | null> {
   const how = p.how;
+  if (how === "open") return guardOpenClose(cp, p, ctx);
   if (how !== "changed" && how !== "corrected") return null;
   const target = p.updates?.method === "declared" ? p.updates.resolved : null;
   if (target === null) return null;
@@ -681,27 +836,8 @@ export async function guardUpdate(cp: Counterpart, p: Proposal, ctx: DepositCont
   } catch {
     return null;
   }
-  let overVec: number[] | null = null;
-  let textVec: number[] | null = null;
-  if (cp["vectors"] !== undefined) {
-    try {
-      // The new memory's vector is the gate's, already in the cache; the old
-      // one's is computed here rather than read from box 3, which a backfill
-      // may not have reached and which may hold another model's vectors.
-      textVec = await cp["vectors"].vector(p.title, p.content);
-      overVec = await cp["vectors"].vector(row.title, row.body);
-    } catch {
-      textVec = null;
-      overVec = null;
-    }
-  }
-  let ignoreNames: string[] = [];
-  try {
-    // The owner's names: half the store says them, so sharing one says nothing.
-    ignoreNames = ownerNames(cp.store);
-  } catch {
-    // No names to set aside: the words read as they are.
-  }
+  const { overVec, textVec } = await pairVectors(cp, p, row);
+  const ignoreNames = ownerNamesOf(cp);
   const read = updateRelatedness({
     over: `${row.title ?? ""}\n${row.body}`,
     text: `${p.title ?? ""}\n${p.content}`,
@@ -719,7 +855,95 @@ export async function guardUpdate(cp: Counterpart, p: Proposal, ctx: DepositCont
     how,
   });
   if (read.related) return null;
-  return { over: target, ...heldView(row), how, by: read.by, cosine: read.cosine, shared: read.shared.length };
+  return { over: target, ...heldView(cp.store, row), how, by: read.by, cosine: read.cosine, shared: read.shared.length };
+}
+
+/**
+ * `how: open` THAT CLOSES AN OPEN ITEM (#245, 2026-12-19). `open` moves
+ * nothing and was never read — but since UR1 a `done` (or `unresolved:
+ * false`) with `how: open` at an open item closes it. On 12-14 such a write
+ * named the wrong id and closed the owner's open question about another
+ * thing. Only this shape is read, and only for sameness (`closeSameness`):
+ * held when both say a good deal and share essentially nothing. A plain
+ * close, a redate and a status change go straight through as before (a
+ * review of #1056: a substantive answer to a longer question shares no word
+ * with it, "which cache ... latency budget" / "Redis on Upstash, p99 ...").
+ * A core memory is left as it was. Vectors are read only when the words
+ * alone say unrelated.
+ */
+async function guardOpenClose(cp: Counterpart, p: Proposal, ctx: DepositContext): Promise<HeldUpdate | null> {
+  const target = p.updates?.method === "declared" ? p.updates.resolved : null;
+  if (target === null) return null;
+  const closes = ctx.facts?.status === "done" || (p.threadSaid === true && p.unresolved === false);
+  if (!closes) return null;
+  let row: MemoryRow | undefined;
+  try {
+    row = cp.store.row(target);
+    if (row === undefined || row.promoted_identity === 1 || row.band === "identity") return null;
+    if (openThreadOf(cp, target) === null) return null;
+  } catch {
+    return null;
+  }
+  const words = {
+    over: `${row.title ?? ""}\n${row.body}`,
+    text: `${p.title ?? ""}\n${p.content}`,
+    ignoreNames: ownerNamesOf(cp),
+    overTags: tagsOfRow(cp, target),
+    textTags: sentTags(ctx.tags),
+  };
+  let read = closeSameness(words);
+  if (!read.related) {
+    const { overVec, textVec } = await pairVectors(cp, p, row);
+    if (overVec !== null && textVec !== null) read = closeSameness({ ...words, overVec, textVec, bar: guardBar(cp.store) });
+  }
+  cp["emit"]("counterpart.update.read", target, {
+    related: read.related,
+    by: read.by,
+    cosine: read.cosine,
+    shared: read.shared.length,
+    how: "open",
+    close: true,
+  });
+  if (read.related) return null;
+  return { over: target, ...heldView(cp.store, row), how: "open", by: read.by, cosine: read.cosine, shared: read.shared.length };
+}
+
+/** The two memories' vectors, both or neither. Never throws. */
+async function pairVectors(cp: Counterpart, p: Proposal, row: MemoryRow): Promise<{ overVec: number[] | null; textVec: number[] | null }> {
+  if (cp["vectors"] === undefined) return { overVec: null, textVec: null };
+  try {
+    // The new memory's vector is the gate's, already in the cache; the old
+    // one's is computed here rather than read from box 3, which a backfill
+    // may not have reached and which may hold another model's vectors.
+    const textVec = await cp["vectors"].vector(p.title, p.content);
+    const overVec = await cp["vectors"].vector(row.title, row.body);
+    return { overVec, textVec };
+  } catch {
+    return { overVec: null, textVec: null };
+  }
+}
+
+/** The owner's names: half the store says them, so sharing one says nothing. */
+function ownerNamesOf(cp: Counterpart): string[] {
+  try {
+    return ownerNames(cp.store);
+  } catch {
+    return [];
+  }
+}
+
+/** The tags a memory carries; none when they cannot be read. */
+function tagsOfRow(cp: Counterpart, id: string): string[] {
+  try {
+    return cp.store.tagsOf(id).map((t) => t.tag);
+  } catch {
+    return [];
+  }
+}
+
+/** The tags a write sent, as plain strings. */
+function sentTags(tags: readonly string[] | null | undefined): string[] {
+  return tags === null || tags === undefined ? [] : tags.filter((t): t is string => typeof t === "string");
 }
 
 /**
@@ -831,7 +1055,8 @@ export function carryAbout(cp: Counterpart, p: Proposal, sent: string | null | u
  * that carried `about`, `saidBy`, `status` and the date but not the title.
  * Now the title of the memory it revises (declared and resolved, as
  * `carryFacts` reads it) is carried — EXCEPT when the write closes something
- * (a dated memory's date dropped or spent, or any `status: done`): "Pay
+ * (a dated memory's date dropped or spent, any `status: done`, or a close
+ * in words with no status sent at a dated memory or an open item, W1): "Pay
  * taxes by the 15th" on the memory that says it was paid reads as still
  * open, so nothing is carried and the reply asks for a title. A sent title
  * always wins. The old title passed the gate when stored.
@@ -883,8 +1108,10 @@ export function carryFacts(cp: Counterpart, p: Proposal, sent: SentFacts | undef
   // the handoff's plans and the night's plan checks list it. The status is
   // not carried, and the reply says so (`planDropped`); a sent one still
   // wins. Only at a DATED memory (`targetDated`), past or ahead, quiet or
-  // plain: an undated plan revised with the flag keeps its status. A write
-  // that sends a new date beside the flag is a moved plan, and keeps it.
+  // plain, or at an OPEN ITEM dated or not (W1, 2026-12-20, the caller's
+  // `closesInWordsAt`): an undated plan that was never open, revised with
+  // the flag, keeps its status. A write that sends a new date beside the flag
+  // is a moved plan, and keeps it.
   const priorStatus = statusOf(row?.status ?? null);
   const closesInWords = p.threadSaid === true && p.unresolved === false && p.dateIntent?.eventDate !== "set" && targetDated;
   const planDropped = sent?.status === undefined && closesInWords && priorStatus !== null && PLAN_STATUSES.includes(priorStatus) ? priorStatus : null;
@@ -1003,6 +1230,26 @@ export function carryThread(cp: Counterpart, p: Proposal, sentStatus: MemoryStat
   return closes !== null
     ? { proposal: { ...p, unresolved: false, threadSaid: true }, inherited: closes }
     : { proposal: { ...p, unresolved: true, threadSaid: true }, inherited: "open" };
+}
+
+/**
+ * A CLOSE IN WORDS (2026-11-19; W1, 2026-12-20): `updates` with
+ * `unresolved: false` sent and no new date beside it, at a DATED memory
+ * (`targetDated`: its reminder, or a repeat's occurrence) or at an OPEN ITEM,
+ * dated or not (declared, resolved, as `carryThread` finds it). There the flag
+ * closes it, so neither its plan status (`carryFacts`) nor, with no status
+ * sent, its title (`carryTitle`) is carried. At an undated memory that was
+ * never open the flag may only say "not a thread", and a plan revised that
+ * way keeps both (2026-11-19).
+ */
+function closesInWordsAt(cp: Counterpart, p: Proposal, targetDated: boolean): boolean {
+  return p.threadSaid === true && p.unresolved === false && p.dateIntent?.eventDate !== "set" && (targetDated || revisesOpen(cp, p));
+}
+
+/** Whether a proposal names (declared, resolved) an open item, as `carryThread` finds it (FL3, F4). */
+function revisesOpen(cp: Counterpart, p: Proposal): boolean {
+  const named = p.updates?.method === "declared" ? p.updates.resolved : null;
+  return named !== null && openThreadOf(cp, named) !== null;
 }
 
 /** Live: not archived, superseded or settled over (`recall/standing.ts#headOf` finds nothing past it). */
@@ -1645,5 +1892,25 @@ export function creditNamedIn(
     });
   } catch (err) {
     cp["emit"]("counterpart.mention.named.failed", memoryId, { door, code: errCode(err) });
+  }
+}
+
+/**
+ * A relay against the memory it names (S2): linked when it is the same thing
+ * (`same-links.ts#relayHolds`). `family`: the original and every telling
+ * already linked "same as" to it, so a third copy is never settled over a
+ * second. Never throws: a check that cannot read links nothing.
+ */
+function relayCheck(cp: Counterpart, id: string, from: string): { from: string; link: boolean; why: string; family: string[] } {
+  try {
+    const persons = new Set(cp.store.subjectsOfKind("person"));
+    const relay = sameMemoryOf(cp.store, id, persons);
+    const original = sameMemoryOf(cp.store, from, persons, new Set(cp.store.deniedIds()));
+    if (relay === null || original === null) return { from, link: false, why: "unreadable", family: [] };
+    const d = relayHolds(relay, original);
+    const family = [from, ...(cp.store.sameLinksOf([from]).get(from) ?? []).map((l) => l.other).filter((o) => o !== id)];
+    return { from, link: d.link, why: d.why, family };
+  } catch {
+    return { from, link: false, why: "unreadable", family: [] };
   }
 }

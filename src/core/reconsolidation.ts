@@ -83,13 +83,15 @@ import { randomBytes } from "node:crypto";
 
 import { Associate } from "./associate/index.js";
 import { namedOtherDays } from "./date-hint.js";
+import { headShown } from "./excerpt.js";
 import { lineOf } from "./fit/index.js";
+import { shownBody } from "./self/mentions.js";
 import { NOT_CARRIED_REMIND_META, THREAD_CLOSED_BY_META_KEY, UNRESOLVED_META_KEY } from "./mint.js";
 import { band, changedFade, cosine, emotionalIntensity, fadeOf, strength, unfade } from "./physics/index.js";
 import { CUE_MODE_META, DATE_FROM_META, DATE_MOVED_TO_META, cueModeOf, recurrenceOf } from "./prospective/index.js";
-import { earlierMark, foldedOver, headOf, isBeliefRow, isHandoff } from "./recall/index.js";
+import { earlierMarkOf, headOf, isBeliefRow, isHandoff } from "./recall/index.js";
 import { similarity } from "./remember/index.js";
-import { RECURRING_META, isStoreError, rowToPhysics, rowTombstoned, statusOf } from "./store/index.js";
+import { RECURRING_META, isStoreError, rowToPhysics, rowTombstoned, saidByOf, statusOf, stemTerm } from "./store/index.js";
 import { isCounterpartIdentityRow, isReaderHostRow, readerNoteLine } from "./reader-note.js";
 import type { ContradictionRow, MemoryRow, Store } from "./store/index.js";
 import { FOLD_SOURCE, SETTLE_HOWS } from "./types.js";
@@ -123,7 +125,7 @@ export const CONTRADICTION_TUNABLES = {
    * the related mean. CAL.
    */
   NEIGHBOUR_COSINE: 0.7,
-  /** Characters of each neighbour's excerpt. */
+  /** Characters of each neighbour's excerpt, before it closes on a sentence (`excerpt.ts#headShown`). */
   EXCERPT_CHARS: 160,
   /** Most neighbours one `session_end` call lists across all its entries (review of #284, M1). */
   NEIGHBOURS_PER_CALL: 12,
@@ -159,6 +161,34 @@ export const CONTRADICTION_TUNABLES = {
   HELD_TEXT_CHARS: 600,
   /** Most rows `heldCorrections` reads of each name (holds newest first). */
   HELD_READ_ROWS: 5000,
+  /**
+   * THE SAMENESS READ's size (2026-12-19, #245): a pair is judged only when
+   * BOTH memories say at least this many content words of their own. A terse
+   * answer ("Done, moved on from it", "Going with Redis") says too little to
+   * judge and goes through, as before. CAL, lightly held.
+   */
+  SAMENESS_MIN_WORDS: 8,
+  /**
+   * THE SAMENESS READ's overlap (2026-12-19, #245): such a pair shares
+   * "essentially nothing" when its shared content words are under this
+   * share of the shorter one's. Measured on the backlog walk's gold pairs
+   * (owner's store, 12-19, numbers only): the 12-14 wrong pair shared 1 of
+   * 42 (0.024); the 67 real declared updates shared 0.158 or more, and of
+   * all 366 pairs read as one thing (newer state or the same), one fell
+   * under 0.1 and none was held by the whole read. Those were `changed`
+   * pairs; an answer closing a longer question shares less (review of #1056),
+   * which is why the read is confined to `how: open` closes. CAL.
+   */
+  SAMENESS_SHARED_SHARE: 0.1,
+  /**
+   * THE SAMENESS READ's meaning rescue (2026-12-19, #245): a pair close in
+   * meaning goes through anyway — at the store's guard bar (`guardBar`) plus
+   * this. Not the bar itself: the 12-14 wrong pair read 0.51 under
+   * potion-base-8M (recomputed on its text), above the owner's store bar
+   * (about 0.44, the 10-11 measure), while the lowest of the 67 real declared
+   * updates read 0.59. CAL.
+   */
+  SAMENESS_COSINE_MARGIN: 0.1,
   /**
    * THE SLOT DETECTOR's meaning bar (2026-10-11, Group 2; reviews 04 and 10
    * C2): a new memory is proposed as the newer state of an older one of the
@@ -209,6 +239,32 @@ export const CONTRADICTION_TUNABLES = {
    * for the writer to settle it awake, short enough that cuts do not pile up. CAL.
    */
   SLOT_EXPIRY_DAYS: 14,
+  /**
+   * A RETELLING (C1, 2026-12-16, Mike's decision: at novelty under about 0.1
+   * the engine settles a near-copy itself). The embedder's cosine, pairwise
+   * against one identified live memory, at which a new memory reads as the
+   * same thing said again. 0.895, not 0.9: the /try/ pair the decision was
+   * made on measured 0.898 (novelty 0.10 as shown, two places) on the static
+   * table, body only. The slot detector was right on only 4 of 7 at 0.85 and
+   * right and wrong overlap in cosine, so this cuts higher, needs the words
+   * too (`RETELL_WORDS`), fades rather than archives, and can be undone. CAL.
+   */
+  RETELL_COSINE: 0.895,
+  /**
+   * And the words (token cosine, `remember/similarity`): `updates:`
+   * resolution's bar for "the same memory". A new state of the same thing
+   * says it in other words, and is the slot detector's. CAL.
+   */
+  RETELL_WORDS: 0.55,
+  /**
+   * Two different words count as one in a retelling at this word cosine (the
+   * embedder's, one word each; `sameTelling`), when their roots differ.
+   * Between the synonyms that must pass (children/kids 0.87, photo/picture
+   * 0.799) and the different things that must not (hijo/hija 0.78,
+   * boyfriend/girlfriend 0.72, husband/wife 0.72, uncle/aunt 0.70); a thin
+   * margin on both sides, so the kin words are a class of their own too. CAL.
+   */
+  RETELL_WORD_MATCH: 0.79,
 } as const;
 
 /** Where the store's guard bar is kept, with the lived day it was measured (`guardBar`). */
@@ -216,6 +272,9 @@ export const GUARD_BAR_META = "reconsolidation.guardBar";
 
 /** The `source` of a pair the slot detector proposed (no DDL: a TEXT value). */
 export const SLOT_SOURCE = "slot";
+
+/** The `source` of a pair the engine settled because the new memory retold an older one (C1, 2026-12-16). */
+export const RETELL_SOURCE = "retell";
 
 /** The archive reason a `corrected` memory carries. */
 export const CORRECTED_REASON = "corrected";
@@ -251,6 +310,32 @@ export const NEIGHBOURS_HINT =
   "These existing memories are close to what you just wrote. Is the new one the newer state of the same thing as one of them (a status moved on, a decision made, the latest release or result)? Then settle it now: remember with only settle {holds: the new id, over: the old id, how: changed, why}; text beside it is stored as a separate memory. If it corrects one, how: corrected; if they disagree and you can't tell which holds, how: open. Otherwise do nothing.";
 
 /**
+ * WHOSE WORDS THEY ARE (2026-12-22; words, not a gate), on a memory marked
+ * as the person's: in a write's neighbours and in the dream's list. Read off `said_by`.
+ */
+export const THEY_SAID = "they said";
+
+/** `THEY_SAID` when the row is marked as the person's words (a copied label counts: the row can't tell), else null. */
+export function theySaid(row: Pick<MemoryRow, "said_by"> | undefined): typeof THEY_SAID | null {
+  return saidByOf(row?.said_by ?? null) === "owner" ? THEY_SAID : null;
+}
+
+/**
+ * The line after a save that put the person's words behind something not said
+ * to be theirs. `back`: a plain `changed`, which a session can turn round
+ * (reopening it is refused: `settle`, `already-settled`). Otherwise the turn
+ * would not bring back all the update took, or is refused: check with them.
+ * "Marked as": a label can be copied from an older memory, and the row does
+ * not say which.
+ */
+export function theirsBehindNote(back: boolean, over: string, holds: string): string {
+  const lead = `${over} is marked as something they said`;
+  return back
+    ? `${lead}. If this is your guess and nothing they said or that happened changed it, put it back: remember with only settle {holds: "${over}", over: "${holds}", how: "changed", why}.`
+    : `${lead}; check with them if they didn't change it.`;
+}
+
+/**
  * The line on the one neighbour that carries an open ask on the write's
  * subject (AS1, 2026-12-09): listed first, so an answer saved without
  * `updates` is shown the ask it answers. The answer is already stored, so the
@@ -274,9 +359,17 @@ export const OPEN_ASK_DATED_NOTE =
 export const SLOT_HINT =
   "This reads as the newer state of the same thing as the memory in `slot`, so that one was marked as possibly out of date, provisionally; tonight's dream confirms or undoes it. If it is, settle it now: remember with only settle {holds, over, how: changed, why}; text beside it is stored as a separate memory. If they are two different things, do nothing.";
 
+/**
+ * The one line beside a retelling the engine settled (C1, 2026-12-16): what
+ * happened, that nothing is owed, and the session's undo.
+ */
+export function retoldNote(pair: string, over: string, title: string | null): string {
+  return `This was a near-copy of ${over}${title === null ? "" : ` (${title})`}, so it was settled for you: the new one holds and that one is shown as earlier. Nothing to do. If they are two different things, remember with settle {pair: "${pair}", undo: true}.`;
+}
+
 /** The same ask, for the memory a write named in `updates` that looked unrelated to it (2026-10-09). */
 export const HELD_HINT =
-  "The memory you named in updates looks unrelated to what you just wrote (few words in common, not close in meaning), so it was left as it was: not changed, not corrected, not linked. Its title and text are here. If the new memory does change or correct it, settle it now: remember with only settle {holds, over, how, why}; text beside it is stored as a separate memory. If not, do nothing.";
+  "The memory you named in updates looks unrelated to what you just wrote (few words in common, not close in meaning), so it was left as it was: not changed, not corrected, not closed, not linked. Its title and text are here. If the new memory does change, correct or answer it, settle it now: remember with only settle {holds, over, how, why}; text beside it is stored as a separate memory. To close an open item anyway, settle with how: changed (open keeps both, so the item stays open). If not, do nothing.";
 
 export type SettleRefusal =
   | "observer"
@@ -562,7 +655,9 @@ export function settle(store: Store, input: SettleInput, opts: { closeFlags?: bo
     const again =
       input.actor === "owner"
         ? `Undo it first — counterparts settle --undo ${pair.via ?? pair.id} — then settle again.`
-        : `If it is settled wrongly, tell the owner: undoing a settle is theirs (counterparts settle --undo ${pair.via ?? pair.id}).`;
+        : retellSettleStands(store, pair.id)
+          ? `The engine settled it as a near-copy. If they are two different things, remember with settle {pair: "${pair.id}", undo: true}.`
+          : `If it is settled wrongly, tell the owner: undoing a settle is theirs (counterparts settle --undo ${pair.via ?? pair.id}).`;
     // Which way it stands, so the writer knows what it would be asking.
     const stands = pair.holds !== null && pair.over !== null ? `: ${pair.holds} holds over ${pair.over}` : "";
     return refuse("already-settled", `${pair.id} is already settled (${pair.how ?? "settled"}${pair.via === null ? "" : `, through ${pair.via}`})${stands}. ${again}`);
@@ -1501,6 +1596,314 @@ export function detectSlot(store: Store, input: { id: string; exclude?: readonly
   }
 }
 
+/** What the retelling detector found: the older memory a new one says again. */
+export interface RetellCandidate {
+  readonly over: string;
+  /** The embedder's cosine between the two, rounded. */
+  readonly cosine: number;
+  /** The word overlap (`remember/similarity`), rounded. */
+  readonly words: number;
+}
+
+/**
+ * IS THIS NEW MEMORY THE SAME THING SAID AGAIN? (C1, 2026-12-16.) Arithmetic,
+ * no model call, modelled on `detectSlot` with its candidate filters: this
+ * session's own writes first, then the stored neighbours; older, same kind,
+ * same `about`, both written by a session, neither dated, not a reading or a
+ * world memory, not protected or core, not a handoff, not already settled
+ * over (`headOf`), never a pair before (an undone retell is not asked again),
+ * not held or erased, nor waiting as the older of a slot proposal. Beyond
+ * those: no window (a copy from last month is still a copy); the same folder
+ * (`origin_scope`: a project's note is not another project's); neither an
+ * open thread (an open task is not faded off Still open by its twin); BOTH
+ * the meaning (`RETELL_COSINE`) and the words (`RETELL_WORDS`); and the two
+ * tellings say the same thing word by word (`sameTelling`). The nearest by
+ * cosine, the session's own on a tie. Null when nothing qualifies or there
+ * are no vectors. Pure read (the word vectors are the store's embedder's);
+ * never throws.
+ */
+export function detectRetelling(store: Store, input: { id: string; exclude?: readonly string[]; session?: string | null; about?: string | null }): RetellCandidate | null {
+  const T = CONTRADICTION_TUNABLES;
+  try {
+    const row = store.row(input.id);
+    if (row === undefined || row.type !== "memory" || row.archived === 1 || row.superseded_by !== null || rowTombstoned(row)) return null;
+    if (row.source !== "authored" || slotExempt(row) || row.created_at === null || row.event_date !== null) return null;
+    if (openItem(store, input.id)) return null;
+    const vec = store.vectorOf(input.id);
+    if (vec === null) return null;
+    // The mark the door is about to write, when it is not on the row yet.
+    const about = row.about ?? input.about ?? null;
+    if (about === "world") return null;
+    const skip = new Set<string>([input.id, ...(input.exclude ?? [])]);
+    const session = input.session ?? null;
+    const own = session === null ? [] : store.memoriesOfSession(session).map((m) => m.id);
+    const near = store.neighbourReader()(input.id, T.SLOT_CANDIDATES) ?? [];
+    let denied: ReadonlySet<string> | null = null;
+    const wordVector = wordVectors(store);
+    const found: (RetellCandidate & { sameSession: boolean })[] = [];
+    const seen = new Set<string>();
+    for (const id of [...own, ...near]) {
+      if (seen.has(id) || skip.has(id)) continue;
+      seen.add(id);
+      const c = store.row(id);
+      if (c === undefined || c.type !== "memory" || c.archived === 1 || c.superseded_by !== null || rowTombstoned(c)) continue;
+      if (c.source !== "authored" || c.kind !== row.kind || (c.about ?? null) !== about || slotExempt(c)) continue;
+      if ((c.origin_scope ?? null) !== (row.origin_scope ?? null)) continue;
+      if (c.event_date !== null || c.created_at === null || c.created_at >= row.created_at) continue;
+      if (c.protected === 1 || c.band === "identity" || c.promoted_identity === 1) continue;
+      const other = store.vectorOf(id);
+      if (other === null || other.length !== vec.length) continue;
+      const cos = cosine(vec, other);
+      if (cos < T.RETELL_COSINE) continue;
+      const words = similarity(row.body, c.body);
+      if (words < T.RETELL_WORDS) continue;
+      if (!sameTelling(row.body, c.body, wordVector)) continue;
+      try {
+        if (isHandoff(store.readProse(id))) continue;
+      } catch {
+        continue;
+      }
+      if (openItem(store, id)) continue;
+      // Held or erased: not there for the person (the stored neighbour list may predate the hold).
+      denied ??= new Set(store.deniedIds());
+      if (denied.has(id)) continue;
+      if (headOf(store, id) !== null || store.contradictionEverBetween(input.id, id)) continue;
+      // Already waiting as the older of a slot proposal: that question is the dream's (as `detectSlot`).
+      if ((store.contradictionsOf([id]).get(id) ?? []).some((p) => p.state === "unsettled" && p.source === SLOT_SOURCE && p.a === id)) continue;
+      found.push({ over: id, cosine: round(cos), words: round(words), sameSession: c.origin_session !== null && c.origin_session === session });
+    }
+    // The closest copy wins; the session's own only breaks a tie.
+    found.sort((a, b) => b.cosine - a.cosine || Number(b.sameSession) - Number(a.sameSession) || (a.over < b.over ? -1 : 1));
+    const best = found[0];
+    return best === undefined ? null : { over: best.over, cosine: best.cosine, words: best.words };
+  } catch {
+    return null;
+  }
+}
+
+/** An open item: its prose says `unresolved: true` (`self/identity.ts#openThread`'s flag). Unreadable is not. */
+function openItem(store: Store, id: string): boolean {
+  try {
+    return store.readProse(id).meta[UNRESOLVED_META_KEY] === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One word's vector by the store's own embedder, read once per word per call —
+ * only for a word that is a whole entry in its English table (`wordNorm`), and
+ * only when the table is there at all (`wordNorm("the")`, as
+ * `owner-waits.ts#weighMany` asks). Anything else has no vector here, so it
+ * matches by root or not at all: subword pieces put "ragazzo" and "ragazza"
+ * at 0.93 and "esposo" and "esposa" at 0.87, which is no evidence of one meaning.
+ */
+function wordVectors(store: Pick<Store, "textVector" | "wordNorm">): (word: string) => number[] | null {
+  const tabled = store.wordNorm("the") !== null;
+  const cache = new Map<string, number[] | null>();
+  return (word) => {
+    if (!tabled) return null;
+    if (!cache.has(word)) cache.set(word, store.wordNorm(word) === null ? null : store.textVector(word));
+    return cache.get(word) ?? null;
+  };
+}
+
+/** Words that carry nothing a retelling could change: articles and pure connectives. */
+const RETELL_STOP: ReadonlySet<string> = new Set("a an the and of to that which".split(" "));
+
+/** Two word vectors this close are one vector (`sameTelling`). */
+const SAME_VECTOR = 0.99999;
+
+/** Saying it is not so: a word that turns a telling round. */
+const NEGATION = /^(?:not|no|never|none|nobody|nothing|nowhere|neither|nor|without|cannot|.+n't)$/;
+
+/**
+ * CLOSED CLASSES (C1 fix round 2): small words that carry the meaning of a
+ * telling, read by class. Within one class, a word on each side the other
+ * lacks is a substitution ("he"/"she", "before"/"after", "some"/"all",
+ * "must"/"might", "are"/"were", "husband"/"wife", "Tuesday"/"Thursday", two
+ * numbers): two things. One side only adds or drops it ("after breaking
+ * their ankle" beside "broke their ankle"; "(around August 2026)" dropped):
+ * still a retelling. Never matched by meaning: "yesterday"/"tomorrow" read
+ * 0.70, "husband"/"wife" 0.72.
+ */
+const CLASSES: ReadonlyMap<string, string> = (() => {
+  const m = new Map<string, string>();
+  const add = (cls: string, words: string): void => {
+    for (const w of words.split(" ")) m.set(w, cls);
+  };
+  add("person", "i me my mine myself we us our ours ourselves you your yours yourself he him his himself she her hers herself it its itself they them their theirs themselves one i'm i've i'd i'll we're we've we'd we'll you're you've you'd you'll he'd he'll she'd she'll they're they've they'd they'll this these those here there");
+  add("place", "in out on off over under up down above below before after into onto from with for at by about around through across along between behind beyond inside outside near far toward towards until since during against past within upon via");
+  add("amount", "some all any every each most few many much more less least both either several");
+  add("modal", "must might may can could should would will shall ought");
+  add("tense", "is are was were be been being am do does did has have had having");
+  add("kin", "husband wife husbands wives boyfriend girlfriend boyfriends girlfriends partner uncle aunt uncles aunts grandma grandpa grandmother grandfather grandmothers grandfathers granny mom dad mum mother father mothers fathers mommy daddy brother sister brothers sisters niece nephew nieces nephews son daughter sons daughters man woman men women boy girl boys girls gentleman lady male female hijo hija hijos hijas hermano hermana hermanos hermanas");
+  add("when", "monday tuesday wednesday thursday friday saturday sunday january february march april june july august september october november december yesterday today tomorrow tonight morning afternoon evening night weekend");
+  add("approximately", "about around approximately roughly nearly almost circa practically virtually");
+  add("count", "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion once twice thrice first second third fourth fifth sixth seventh eighth ninth tenth last next");
+  return m;
+})();
+
+/** About, around: an approximation of the day or number right after it, read as part of that. */
+const APPROXIMATE: ReadonlySet<string> = new Set("about around approximately roughly nearly almost circa".split(" "));
+
+/**
+ * Classes where a word on ONE side is already a different telling (C1 fix
+ * round 3): "might move" is not "move", "less meat" is not "meat", "almost
+ * quit" is not "quit", "about done" is not "done". Person, place, day and count
+ * stay two-sided: "after breaking" beside "broke", "(around August 2026)" dropped.
+ */
+const STRICT_CLASSES: ReadonlySet<string> = new Set(["modal", "amount", "approximately"]);
+
+/**
+ * The commonest irregular past forms, to their base: the stemmer meets
+ * "played" and "play" by rule, and these the same way ("broke" and
+ * "breaking"). Copulas are not here: "are" and "were" are a class.
+ */
+const IRREGULAR: ReadonlyMap<string, string> = new Map(
+  (
+    "broke:break broken:break ran:run went:go gone:go came:come took:take taken:take gave:give given:give made:make saw:see seen:see " +
+    "wrote:write written:write ate:eat eaten:eat drove:drive driven:drive bought:buy brought:bring thought:think told:tell said:say " +
+    "felt:feel left:leave met:meet paid:pay sold:sell sent:send spent:spend built:build lost:lose won:win began:begin begun:begin " +
+    "got:get gotten:get fell:fall fallen:fall flew:fly flown:fly kept:keep found:find held:hold knew:know known:know grew:grow " +
+    "grown:grow swam:swim sang:sing taught:teach caught:catch fought:fight slept:sleep stood:stand wore:wear worn:wear chose:choose " +
+    "chosen:choose spoke:speak spoken:speak forgot:forget forgotten:forget rode:ride ridden:ride threw:throw thrown:throw woke:wake " +
+    "hurt:hurt cut:cut put:put read:read heard:hear understood:understand"
+  )
+    .split(" ")
+    .map((p) => p.split(":") as [string, string]),
+);
+
+/** A word's root for a retelling: its irregular base, then the store's own stemmer. */
+function rootOf(w: string): string {
+  return stemTerm(IRREGULAR.get(w) ?? w);
+}
+
+/** A letter outside ASCII: the word rules here read English only. */
+const NON_ASCII_LETTER = /(?![\u0000-\u007f])\p{L}/u;
+
+/** A text's words, lowercase, a possessive's `'s` dropped, the curly apostrophe read as straight. */
+function wordsOf(text: string): string[] {
+  return text
+    .replace(/[‘’]/g, "'")
+    .toLowerCase()
+    .split(/[^a-z0-9']+/)
+    .map((w) => w.replace(/^'+|'+$/g, "").replace(/'s$/, ""))
+    .filter((w) => w.length > 0);
+}
+
+/** Its words, an approximation before a day or a number left out ("about four", "around August"). */
+function tellingWords(text: string): string[] {
+  const ws = wordsOf(text);
+  const counted = (w: string | undefined): boolean => w !== undefined && (/\d/.test(w) || CLASSES.get(w) === "count" || CLASSES.get(w) === "when");
+  return ws.filter((w, i) => !(APPROXIMATE.has(w) && counted(ws[i + 1])));
+}
+
+/**
+ * DO THE TWO TELL THE SAME THING, WORD BY WORD? (C1, the review of #1016 and
+ * its delta review; lightly held.) Meaning and overlap alone settled
+ * son/daughter, he/she, before/after, some/all, must/might, are/were,
+ * husband/wife, kitchen/bathroom and Tuesday/Thursday pairs at cos 0.90–0.98.
+ * Each of these is enough to say no:
+ *
+ *   - a letter outside ASCII in either: the word rules below read English
+ *     only, so a line in another script would be compared by its ASCII words
+ *     alone ("Встреча с Bob … Q3" read as copies at words 1.00);
+ *   - NEGATION differs (not, no, never, n't, cannot…), counted;
+ *   - a SUBSTITUTION in a closed class (`CLASSES`): person, place and order,
+ *     amount, modal, tense, kin and gender, day and time, count;
+ *   - an UNMATCHED WORD: every other word either side has that the other
+ *     lacks must meet one there by its root (irregular base, then
+ *     `store/stem.ts`: broke/breaking, month/months), or by the embedder's
+ *     word cosine at `RETELL_WORD_MATCH` (children/kids 0.87, photo/picture
+ *     0.80; hijo/hija 0.78 and husband/wife 0.72 do not). Two different words
+ *     with one vector don't match.
+ *
+ * Only articles and pure connectives are let go (`RETELL_STOP`). So a
+ * telling that adds one content word is not a retelling: narrower than
+ * "novelty under 0.1", on the safe side. Without word vectors only roots
+ * match. Pure.
+ */
+export function sameTelling(a: string, b: string, wordVector: (word: string) => number[] | null = () => null): boolean {
+  if (NON_ASCII_LETTER.test(a) || NON_ASCII_LETTER.test(b)) return false;
+  const wa = tellingWords(a);
+  const wb = tellingWords(b);
+  const negations = (ws: readonly string[]): number => ws.filter((w) => NEGATION.test(w)).length;
+  if (negations(wa) !== negations(wb)) return false;
+  const classOf = (w: string): string | undefined => (/\d/.test(w) ? "count" : CLASSES.get(w));
+  const sa = new Set(wa);
+  const sb = new Set(wb);
+  const unshared = (mine: Set<string>, theirs: Set<string>, cls: string): boolean => [...mine].some((w) => classOf(w) === cls && !theirs.has(w));
+  for (const cls of new Set([...wa, ...wb].map(classOf).filter((c): c is string => c !== undefined))) {
+    const here = unshared(sa, sb, cls);
+    const there = unshared(sb, sa, cls);
+    if (STRICT_CLASSES.has(cls) ? here || there : here && there) return false;
+  }
+  const content = (ws: Set<string>): string[] => [...ws].filter((w) => !RETELL_STOP.has(w) && !NEGATION.test(w) && classOf(w) === undefined);
+  const ca = content(sa);
+  const cb = content(sb);
+  const rootsA = new Set(ca.map(rootOf));
+  const rootsB = new Set(cb.map(rootOf));
+  const matched = (w: string, others: readonly string[]): boolean => {
+    const v = wordVector(w);
+    if (v === null) return false;
+    return others.some((o) => {
+      const u = wordVector(o);
+      if (u === null || u.length !== v.length) return false;
+      // Two different words with the same vector: the embedder knows neither
+      // (a stand-in, or both off its table), which is no evidence they mean one thing.
+      const c = cosine(v, u);
+      return c >= CONTRADICTION_TUNABLES.RETELL_WORD_MATCH && c < SAME_VECTOR;
+    });
+  };
+  for (const w of ca) if (!sb.has(w) && !rootsB.has(rootOf(w)) && !matched(w, cb)) return false;
+  for (const w of cb) if (!sa.has(w) && !rootsA.has(rootOf(w)) && !matched(w, ca)) return false;
+  return true;
+}
+
+/**
+ * DO TWO TEXTS NAME DIFFERENT DAYS OR NUMBERS, OR SAY OPPOSITE THINGS? (W2,
+ * 2026-12-20, for the write-up check; tightened in the review of #1066.) A
+ * day, time or number (digits count) on EITHER side that the other lacks —
+ * the 13th and the 20th, "in March" on one side only — or a different count
+ * of negations ("did NOT confirm"): the two may be about different
+ * occurrences, or say opposite things, however alike their other words. Pure.
+ */
+export function particularsDiffer(a: string, b: string): boolean {
+  const classOf = (w: string): string | undefined => (/\d/.test(w) ? "count" : CLASSES.get(w));
+  const la = tellingWords(a);
+  const lb = tellingWords(b);
+  const negations = (ws: readonly string[]): number => ws.filter((w) => NEGATION.test(w)).length;
+  if (negations(la) !== negations(lb)) return true;
+  const wa = new Set(la);
+  const wb = new Set(lb);
+  for (const cls of ["when", "count"]) {
+    if ([...wa].some((w) => classOf(w) === cls && !wb.has(w))) return true;
+    if ([...wb].some((w) => classOf(w) === cls && !wa.has(w))) return true;
+  }
+  return false;
+}
+
+/**
+ * Was this pair settled by the engine as a retelling, and does that settle
+ * still stand (its newest settle not undone, made by the detector)? The one
+ * kind of settle a session may undo (C1): the owner's, a writer's, a dream's
+ * stay theirs. Never throws.
+ */
+export function retellSettleStands(store: Pick<Store, "contradiction" | "contradictionSettles">, pairId: string): boolean {
+  try {
+    const pair = store.contradiction(pairId);
+    if (pair === undefined || pair.source !== RETELL_SOURCE || pair.state !== "settled" || pair.via !== null) return false;
+    const last = store
+      .contradictionSettles({ pairId })
+      .filter((x) => x.action === "settle" && x.undone === 0)
+      .pop();
+    return last?.actor === "detector";
+  } catch {
+    return false;
+  }
+}
+
 export type SlotOutcome =
   | {
       readonly ok: true;
@@ -1774,8 +2177,26 @@ export interface Neighbour {
   readonly excerpt: string;
   /** A reader host's own note, labelled (option B, `reader-note.ts#readerNoteLine`). Absent: an ordinary memory. */
   readonly reader?: string;
+  /** `THEY_SAID`: marked as the person's words. Absent: not said to be theirs. */
+  readonly saidBy?: typeof THEY_SAID;
   /** `OPEN_ASK_NOTE` or `OPEN_ASK_DATED_NOTE` (AS1): it carries an open ask on the write's subject, so it is listed first; at most one per write. Absent: it does not. */
   readonly openAsk?: string;
+  /** The folder the open ask was written in, when that is not the writer's (W2, 2026-12-20). Only beside `openAsk`. */
+  readonly folder?: string;
+}
+
+/**
+ * WHERE AN OPEN ASK MAY BE OFFERED FROM (W2, 2026-12-20), the caller's
+ * folder rules, asked of the one row that would be flagged. Absent: every
+ * folder, unfenced (AS1 as it was).
+ */
+export interface AskFolders {
+  /** The folder setting's fence (`dream/slices.ts#memoryClosedTo`): true for a row whose folder is off, paused or observer. Never flagged. */
+  readonly closed?: (row: MemoryRow) => boolean;
+  /** The row's folder when it is not one of the writer's project folders; null when it is, or has none. */
+  readonly elsewhere?: (row: MemoryRow) => string | null;
+  /** Flag only an ask from another folder (`elsewhere` non-null): `session_end`, whose own ask lists its own. */
+  readonly elsewhereOnly?: boolean;
 }
 
 /**
@@ -1818,22 +2239,15 @@ function openAskOf(row: MemoryRow, meta: Readonly<Record<string, unknown>>): { l
 }
 
 /**
- * A write read as an ANSWER (AS1 fix round): it says something was done, or
- * the owner said it — `answersReminder`'s gate — and it is not itself an ask,
- * a plan or an open thread. A progress note on a plan is neither.
+ * A write read as an ANSWER (AS1 fix round; narrowed POLISH 12-17): it says
+ * something was done (`status: done`; a done row carries no open ask,
+ * `openAskOf`). A progress note on a plan is not one. Owner-said alone no
+ * longer counts (it did with `answersReminder`'s gate): in
+ * the 12-16 live read, 2 of 35 owner-said writes without `done` that were
+ * flagged answered the ask they were shown (`done` writes: 15 of 88).
  */
-function writeAnswers(row: MemoryRow, meta: Readonly<Record<string, unknown>>): boolean {
-  if (statusOf(row.status) !== "done" && row.said_by !== "owner") return false;
-  if (statusOf(row.status) === "proposed") return false;
-  return openAskOf(row, meta) === null;
-}
-
-function excerptOf(body: string, chars: number): string {
-  const flat = body.replace(/\s+/g, " ").trim();
-  if (flat.length <= chars) return flat;
-  const hard = flat.slice(0, Math.max(0, chars - 1));
-  const space = hard.lastIndexOf(" ");
-  return `${space > chars * 0.6 ? hard.slice(0, space) : hard}…`;
+function writeAnswers(row: MemoryRow): boolean {
+  return statusOf(row.status) === "done";
 }
 
 /**
@@ -1847,7 +2261,10 @@ function excerptOf(body: string, chars: number): string {
  * model call; bounded.
  *
  * **An open ask first** (AS1, 2026-12-09; fix round): when the write reads
- * as an answer (`writeAnswers`: done or owner-said, not itself an ask), the
+ * as an answer (`writeAnswers`: done, not itself an open thread) and the caller
+ * asks for it (`openAsk`, on unless false; `session_end` turns it off since
+ * POLISH 12-17: the note landed as the session closed, where no one acted on
+ * it, and that call's own ask already lists what is still open), the
  * first neighbour, in the usual order, that carries an open ask
  * (`openAskOf`) and is not settled over is moved to the front with
  * `OPEN_ASK_NOTE` (`OPEN_ASK_DATED_NOTE` when it holds a date). One at most.
@@ -1856,10 +2273,16 @@ function excerptOf(body: string, chars: number): string {
  * is not read as waiting on a publish note); the sentence also counts toward
  * the row clearing the bar at all, so a long memory mostly about something
  * else is still found. Nothing is closed here.
+ *
+ * **Any folder, fenced** (W2, 2026-12-20): the candidates were always every
+ * folder's; the caller's `askFolders` now keeps an ask in a folder the folder
+ * setting closes from being flagged (it may still be listed as a plain
+ * neighbour, as before), labels one from outside the writer's project with
+ * its `folder`, and, for `session_end`, flags only such an ask.
  */
 export function writeNeighbours(
   store: Store,
-  input: { id: string; exclude?: readonly string[]; limit?: number; session?: string | null },
+  input: { id: string; exclude?: readonly string[]; limit?: number; session?: string | null; openAsk?: boolean; askFolders?: AskFolders },
 ): Neighbour[] {
   const T = CONTRADICTION_TUNABLES;
   const row = store.row(input.id);
@@ -1877,13 +2300,7 @@ export function writeNeighbours(
   }
   const text = `${row.title ?? ""}\n${row.body}`;
   const skip = new Set<string>([input.id, ...(input.exclude ?? [])]);
-  const answering = (() => {
-    try {
-      return writeAnswers(row, store.readProse(input.id).meta);
-    } catch {
-      return false;
-    }
-  })();
+  const answering = input.openAsk !== false && writeAnswers(row);
   const vec = (() => {
     try {
       return store.vectorOf(input.id);
@@ -1908,7 +2325,7 @@ export function writeNeighbours(
   } catch {
     /* an unreadable index answers nothing */
   }
-  const scored: { id: string; score: number; row: MemoryRow; ask: boolean }[] = [];
+  const scored: { id: string; score: number; row: MemoryRow; ask: boolean; folder?: string | null }[] = [];
   const seen = new Set<string>();
   for (const id of candidates) {
     if (seen.has(id) || skip.has(id)) continue;
@@ -1933,7 +2350,8 @@ export function writeNeighbours(
     }
     if (lex < T.NEIGHBOUR_LEXICAL && (cos === null || cos < T.NEIGHBOUR_COSINE)) continue;
     const onSubject = asks !== null && (asks.line === null || similarity(text, asks.line) >= T.NEIGHBOUR_LEXICAL);
-    scored.push({ id, score: Math.max(lex, cos ?? 0), row: c, ask: onSubject && headOf(store, id) === null });
+    const ask = onSubject && headOf(store, id) === null && askFrom(c, input.askFolders);
+    scored.push({ id, score: Math.max(lex, cos ?? 0), row: c, ask, ...(ask ? { folder: askFolderOf(c, input.askFolders) } : {}) });
   }
   scored.sort((a, b) => Number(own.has(b.id)) - Number(own.has(a.id)) || b.score - a.score || (a.id < b.id ? -1 : 1));
   // One ask at most, moved to the front; the rest keep their order.
@@ -1954,16 +2372,40 @@ export function writeNeighbours(
       const h = store.row(head);
       if (h === undefined) continue;
     }
+    const mark = earlierMarkOf(store, s.id);
     out.push({
       id: s.id,
-      ...(head === null ? {} : { standing: earlierMark(head, foldedOver(store, s.id, head)) }),
+      ...(mark === null ? {} : { standing: mark }),
       title: s.row.title === null || s.row.title.trim().length === 0 ? lineOf({ body: s.row.body }) || null : s.row.title,
-      excerpt: excerptOf(s.row.body, T.EXCERPT_CHARS),
+      // A chapter's summary can be one: less its sentences about a deleted memory (DEL1), as every reader is shown it.
+      excerpt: headShown(shownBody(store, s.id, s.row.body), T.EXCERPT_CHARS),
       ...readerLabelOf(s.row),
+      ...(theySaid(s.row) === null ? {} : { saidBy: THEY_SAID }),
       ...(s.ask && s === scored[0] ? { openAsk: s.row.event_date === null ? OPEN_ASK_NOTE : OPEN_ASK_DATED_NOTE } : {}),
+      ...(s.ask && s === scored[0] && typeof s.folder === "string" ? { folder: s.folder } : {}),
     });
   }
   return out;
+}
+
+/** May this row be offered as the write's open ask under the caller's folder rules (`AskFolders`)? Never throws: an unreadable rule offers nothing. */
+function askFrom(row: MemoryRow, rules: AskFolders | undefined): boolean {
+  if (rules === undefined) return true;
+  try {
+    if (rules.closed?.(row) === true) return false;
+    return rules.elsewhereOnly !== true || (rules.elsewhere?.(row) ?? null) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** The ask's folder when it is another folder's (`AskFolders.elsewhere`), else null. */
+function askFolderOf(row: MemoryRow, rules: AskFolders | undefined): string | null {
+  try {
+    return rules?.elsewhere?.(row) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** A reader host's own note's label, for a line a writer is shown (option B, 2026-11-10). */
@@ -2058,6 +2500,46 @@ export function updateRelatedness(input: {
 }
 
 /**
+ * DO THESE TWO SHARE ANYTHING AT ALL? (2026-12-19, #245) A looser read than
+ * `updateRelatedness`, for one shape only: a `how: open` write that closes
+ * an open item (`counterpart-deposit.ts#guardOpenClose`). It holds only the
+ * clearly unrelated pair: both say enough to judge
+ * (`SAMENESS_MIN_WORDS` content words each), they share under
+ * `SAMENESS_SHARED_SHARE` of the shorter one's content words and no tag, and,
+ * when there are two vectors, they are not close in meaning (under the
+ * store's bar plus `SAMENESS_COSINE_MARGIN`). The 12-14 trace: a substantive
+ * answer about one thing, sent with the wrong id, closed the owner's open
+ * question about another; the two shared one word in 42. Pure.
+ */
+export function closeSameness(input: {
+  readonly over: string;
+  readonly text: string;
+  readonly overTags?: readonly string[];
+  readonly textTags?: readonly string[];
+  readonly overVec?: readonly number[] | null;
+  readonly textVec?: readonly number[] | null;
+  readonly ignoreNames?: readonly string[];
+  /** The store's guard bar (`guardBar`); absent, `UPDATE_COSINE`. */
+  readonly bar?: number;
+}): UpdateRelatedness {
+  const T = CONTRADICTION_TUNABLES;
+  const ignore = new Set((input.ignoreNames ?? []).flatMap((n) => n.toLowerCase().split(/[^a-z']+/)).filter((w) => w.length >= 3));
+  const a = contentWords(input.over, ignore);
+  const b = contentWords(input.text, ignore);
+  const shared = [...a].filter((w) => b.has(w));
+  const x = input.overVec ?? null;
+  const y = input.textVec ?? null;
+  const cos = x !== null && y !== null && x.length > 0 && x.length === y.length ? cosine(x, y) : null;
+  const tagSet = new Set((input.overTags ?? []).map((t) => t.toLowerCase()));
+  const sharesTag = (input.textTags ?? []).some((t) => tagSet.has(t.toLowerCase()));
+  const tooShort = a.size < T.SAMENESS_MIN_WORDS || b.size < T.SAMENESS_MIN_WORDS;
+  const close = cos !== null && cos >= Math.max(T.UPDATE_COSINE, input.bar ?? 0) + T.SAMENESS_COSINE_MARGIN;
+  const overlaps = shared.length >= T.SAMENESS_SHARED_SHARE * Math.min(a.size, b.size);
+  const related = tooShort || overlaps || sharesTag || close;
+  return { related, by: cos === null ? "words" : "meaning", cosine: cos === null ? null : round(cos), shared };
+}
+
+/**
  * THE STORE'S GUARD BAR (2026-10-11): what a random pair of live memories
  * reads in THIS store, at `GUARD_BAR_QUANTILE`, never under `UPDATE_COSINE`.
  * Measured once per lived day — the first guarded write of the day pays a few
@@ -2130,7 +2612,7 @@ export interface HeldUpdate {
   /** The memory named in `updates`, left as it was. */
   readonly over: string;
   readonly title: string | null;
-  /** Its text, cut at `HELD_TEXT_CHARS`. Null is no longer produced (2026-10-21); the type goes with the column's. */
+  /** Its text, closed on a sentence near `HELD_TEXT_CHARS`, what is left out said. Null is no longer produced (2026-10-21); the type goes with the column's. */
   readonly text: string | null;
   /** The settle the writer declared. */
   readonly how: SettleHow;
@@ -2140,10 +2622,10 @@ export interface HeldUpdate {
   readonly shared: number;
 }
 
-/** A held memory's title and text, shaped for the writer (`HeldUpdate`). */
-export function heldView(row: Pick<MemoryRow, "title" | "body">): { title: string | null; text: string | null } {
+/** A held memory's title and text, shaped for the writer (`HeldUpdate`); a chapter's summary less its sentences about a deleted memory. */
+export function heldView(store: Store, row: Pick<MemoryRow, "id" | "title" | "body">): { title: string | null; text: string | null } {
   const title = row.title === null || row.title.trim().length === 0 ? lineOf({ body: row.body }) || null : row.title;
-  return { title, text: excerptOf(row.body, CONTRADICTION_TUNABLES.HELD_TEXT_CHARS) };
+  return { title, text: headShown(shownBody(store, row.id, row.body), CONTRADICTION_TUNABLES.HELD_TEXT_CHARS) };
 }
 
 /** One held `updates`, as its durable row recorded it (`CONTRADICTION_HELD_EVENT`). */

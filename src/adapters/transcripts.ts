@@ -35,7 +35,7 @@ import type { IndexFence, RefreshReport, TranscriptHit, TranscriptIndex } from "
 import type { PromptMark, SpanBuffer } from "../core/remember/spans.js";
 import type { AdapterConfig } from "./config.js";
 import { isPseudoScope } from "./hosts.js";
-import { canonicalScopePath, lookupScope, readScopes, stanceOfMode } from "./scopes.js";
+import { type Pause, canonicalScopePath, lookupScope, pausesIn, readScopes, stanceOfMode } from "./scopes.js";
 import { TRANSCRIPTS_DELETED_KEY } from "./transcripts-switch.js";
 
 // The switch, the keys and the words live in a light leaf of their own, so the
@@ -227,12 +227,20 @@ export interface TranscriptWiring {
   readonly host?: (captured: readonly string[], aid: HostAid) => TranscriptSource | null;
   /** The store's meta, for the owner's delete-all moment (`TRANSCRIPTS_DELETED_KEY`). Absent: none. */
   readonly meta?: { getMeta(key: string): string | undefined };
+  /**
+   * A host's OWN sources (RES1e, 2026-12-17: a hosted resident's transcripts, kept in its store's database): sessions
+   * the host itself vouches for, so each session's folder counts as captured, and every one is read behind the same
+   * folder fence as the rest (the scopes file). Absent: none, and every answer is as before.
+   */
+  readonly extra?: readonly TranscriptSource[];
 }
 
 /** What a host source is handed beside the captured folders. */
 export interface HostAid {
   /** A working directory whose scope is on (or unset), read now; anything else refuses. */
   readonly allowCwd: (cwd: string) => boolean;
+  /** A folder's latest pause, by the registry read now (`scopes.ts#pausesIn`). */
+  readonly pauseOf: (folder: string) => Pause | undefined;
   readonly heads?: HeadCache;
   /**
    * The on-markers this store wrote for a session, in every scope (P8 lane
@@ -267,7 +275,16 @@ export function cwdRule(scopesFile: string | undefined): (cwd: string) => boolea
 
 /** The sources, each behind the fence, Claude Code's first (it is fuller); the fence; and the per-turn folder rule. */
 export function transcriptSources(w: TranscriptWiring, heads?: HeadCache): { readonly sources: TranscriptSource[]; readonly fence: IndexFence; readonly allowCwd: (cwd: string) => boolean; readonly hostOn: boolean } {
-  const captured = capturedFolders(w.buffer);
+  const extra = w.extra ?? [];
+  // A host's own source vouches for its sessions' folders (`TranscriptWiring.extra`); the fence still reads the registry.
+  const vouched = extra.flatMap((src) => {
+    try {
+      return src.sessions().flatMap((x) => (x.folder === null || x.folder.length === 0 ? [] : [x.folder]));
+    } catch {
+      return [];
+    }
+  });
+  const captured = vouched.length === 0 ? capturedFolders(w.buffer) : [...capturedFolders(w.buffer), ...vouched];
   const fence = transcriptFence({ ...(w.scopesFile === undefined ? {} : { scopesFile: w.scopesFile }), captured });
   const allowCwd = cwdRule(w.scopesFile);
   const sources: TranscriptSource[] = [];
@@ -275,7 +292,7 @@ export function transcriptSources(w: TranscriptWiring, heads?: HeadCache): { rea
   const marks = promptMarksBySession(w.buffer);
   let host: TranscriptSource | null = null;
   try {
-    host = w.host?.(captured, { allowCwd, promptMarks: (session) => (marks === null ? null : (marks.get(session) ?? [])), ...(heads === undefined ? {} : { heads }) }) ?? null;
+    host = w.host?.(captured, { allowCwd, pauseOf: pausesIn(w.scopesFile, Date.now()), promptMarks: (session) => (marks === null ? null : (marks.get(session) ?? [])), ...(heads === undefined ? {} : { heads }) }) ?? null;
   } catch {
     host = null;
   }
@@ -298,6 +315,7 @@ export function transcriptSources(w: TranscriptWiring, heads?: HeadCache): { rea
   // session falls back to its spans (above).
   const hostSees = host;
   sources.push(fenced(spanTranscripts(w.buffer), (s) => fence(s) && (hostSees === null || !marked(s.session) || hostSees.session(s.session) === undefined)));
+  for (const src of extra) sources.push(fenced(src, fence));
   return { sources, fence, allowCwd, hostOn: host !== null };
 }
 

@@ -180,8 +180,7 @@ import {
   OPEN_START,
   earlierMark,
   everydayFactor,
-  headOf,
-  foldedOverIn,
+  labelHead,
   isFoldPair,
   informativeness,
   localKey,
@@ -192,23 +191,28 @@ import type { DayWindow, FeelingWhose, SemanticSource, TimeAsk } from "../../cor
 import { STOPWORDS } from "../../core/recall/reference.js";
 import { recurringWindowAt, withTunables } from "../../core/prospective/index.js";
 import { statusOf, stemTerm, tokenize } from "../../core/store/index.js";
-import type { ContradictionRow, RecallRow } from "../../core/store/index.js";
+import type { ContradictionRow, RecallRow, SameLink } from "../../core/store/index.js";
 import { addDays, daysBetween, localDate, localTime, occurrenceBetween, parseCalendarDate, readableMonth, readableRecurrence } from "../../core/time.js";
 import type { Recurrence } from "../../core/time.js";
 import { updatedDay } from "../../core/updated.js";
-import { UNBOUND_SESSION } from "../../core/types.js";
+import { holdsUntilOf, UNBOUND_SESSION } from "../../core/types.js";
+import { holdsMayHaveEnded } from "../../core/close-hint.js";
+import { holdsUntilDate } from "../../core/remember/proposals.js";
 import {
   RECALL_EXCERPT_CHARS,
   RECALL_MAX_IDS,
   RECALL_RESULT_CHARS,
   cutExcerpt,
   refocus,
-  focusExcerpt,
+  focusWithRequest,
   hasFaded,
   nightlyMade,
   provenanceParts,
+  requestLeftOut,
+  shownTitle,
 } from "./deliberate.js";
-import type { ExcerptFocus } from "./deliberate.js";
+import type { ExcerptFocus, FocusedExcerpt } from "./deliberate.js";
+import { REQUEST_CHARS, flattenKeepingBreaks, leftOut, mostShown, unbroken } from "../../core/excerpt.js";
 import { isTold } from "../../core/told.js";
 import { MENTION_CUT_REVISE_REASON, pendingKeys, shownBody } from "../../core/self/mentions.js";
 import { TITLE_CUT_REASON, TITLE_RESTORE_REASON } from "../../core/self/deleted-titles.js";
@@ -284,6 +288,21 @@ export const FACTS_TAIL_TITLE_CHARS = 80;
  * step back and none loses a block.
  */
 export const FACTS_WHOLE_CHARS = 700;
+
+/**
+ * THE STEPS BETWEEN 700 AND 300 (2026-12-22). Finishing sentences and saying
+ * what is left out makes an answer longer, and on real questions that alone
+ * pushed three in ten from 700 straight to 300. These hold most of them, inside
+ * the same `RECALL_RESULT_CHARS`.
+ */
+export const FACTS_MIDDLE_CHARS: readonly number[] = [600, 500];
+
+/**
+ * A memory that would leave out fewer characters than this is shown whole,
+ * while the answer fits that way (2026-12-22): the note costs most of a
+ * sentence itself, and a memory's end is where a condition often is.
+ */
+export const FACTS_FILL_CHARS = 300;
 
 /**
  * How many reminders "also due in this window" lists, by date, before saying
@@ -502,6 +521,20 @@ export interface CorrectedVersion {
   readonly id: string;
 }
 
+/** A result's words cut for a smaller room, each with its own place kept (`deliberate.ts#focusExcerpt`). */
+export interface ItemCut {
+  readonly body: string;
+  readonly focus?: ExcerptFocus;
+  readonly match?: { readonly start: number; readonly end: number };
+  readonly mid?: true;
+  /** A request to keep it to oneself, from the words left out: shown after the note of them (`deliberate.ts#focusWithRequest`). */
+  readonly asked?: string;
+}
+
+function cutOf(e: FocusedExcerpt & { readonly asked?: string }): ItemCut {
+  return { body: unbroken(e.text), ...(e.focus === undefined ? {} : { focus: e.focus }), ...(e.match === undefined ? {} : { match: e.match }), ...(e.mid === true ? { mid: true as const } : {}), ...(e.asked === undefined ? {} : { asked: unbroken(e.asked) }) };
+}
+
 export interface FactItem {
   readonly id: string;
   /** Below reach (`deliberate.ts#hasFaded`): ranked with the rest, body shown, labeled faded. */
@@ -527,7 +560,19 @@ export interface FactItem {
    * back from `FACTS_WHOLE_CHARS` shows what a 300 excerpt shows, focused on
    * the question's part as QX1 focuses it, not a cut of the longer one.
    */
-  readonly short?: { readonly body: string; readonly focus?: ExcerptFocus };
+  readonly short?: ItemCut;
+  /** The same at each of `FACTS_MIDDLE_CHARS` (600, 500) that `body` runs past, by its step. */
+  readonly middle?: Readonly<Record<number, ItemCut>>;
+  /** Where the question's heaviest word is in `body`, when `body` is the head of longer words: a smaller cut keeps it. */
+  readonly match?: { readonly start: number; readonly end: number };
+  /** `body` opens, breaks off or closes inside a sentence (`core/excerpt.ts`); said when it is shown (`leftOut`). */
+  readonly mid?: true;
+  /** The request `body` leaves out (`ItemCut.asked`). */
+  readonly asked?: string;
+  /** All the words, when `body` leaves out few enough that they may be shown instead (`FACTS_FILL_CHARS`). */
+  readonly full?: string;
+  /** How long the words `body` is an excerpt of are (a chapter's own, not its journal's), so what is left out can be counted. */
+  readonly wordChars: number;
   /**
    * A match the open end's before-block added past TW1's picks (HR2, A2):
    * shown at `RECALL_EXCERPT_CHARS`, and left out before any result steps
@@ -579,6 +624,8 @@ export interface FactItem {
   readonly current: boolean;
   /** For an earlier version shown on its own: the current one's id ("a later version" when this asker may not be told it). */
   readonly now?: string;
+  /** With `now`: nothing live holds now, and `now` is the forgotten replacement (`recall/standing.ts#labelHead`). */
+  readonly nowFaded?: true;
   /** With `now`: a dream fold's part — `folded into <now>`, not `earlier — now` (`recall/standing.ts#foldedOver`). */
   readonly folded?: true;
   readonly earlier: readonly EarlierVersion[];
@@ -595,6 +642,12 @@ export interface FactItem {
   readonly correctedShown?: readonly CorrectedVersion[];
   /** Pair labels besides earlier/corrected: disagrees with, unsettled. */
   readonly standing: readonly string[];
+  /** What this rule or fact holds until, as written (FL3, 2026-12-16, `meta.holdsUntil`); absent when it names none. */
+  readonly holdsUntil?: string;
+  /** A holds-until in date words, the date it named when written ("next Friday" → `2026-09-04`); absent otherwise. */
+  readonly holdsUntilOn?: string;
+  /** The day the night thought what it holds until may have happened (FL3, `close-hint.ts#holdsMayHaveEnded`); absent when it did not. */
+  readonly holdsEnded?: string;
   readonly ways: readonly FactWay[];
   /**
    * Under a time window: whether its event date, its reminder date (a window
@@ -665,6 +718,8 @@ export interface FactTailItem {
    * review of #544).
    */
   readonly now?: string;
+  /** With `now`: it is the forgotten replacement, marked so (`labelHead`). */
+  readonly nowFaded?: true;
   /** With `now`: a dream fold's part, marked `folded into …` (`earlierMark`). */
   readonly folded?: true;
 }
@@ -962,6 +1017,74 @@ function plainLine(text: string, max: number): string {
     .replace(/\s+/g, " ")
     .trim();
   return flat.length <= max ? flat : `${flat.slice(0, max - 1).trimEnd()}…`;
+}
+
+/**
+ * A TRUE NEAR-COPY, the one "same as" pair that folds (S2): the same words in
+ * the same order (case, punctuation and spacing aside; every word counts, two
+ * letters, "almost" and "his" included), the same title, and the same speaker,
+ * status, event date and reminder date, the same kind and folder, both open or
+ * neither. Anything else is shown beside its partner.
+ */
+export function sameWordsExactly(
+  a: { title: string | null; body: string },
+  b: { title: string | null; body: string },
+  ra: (Pick<RecallRow, "said_by" | "status" | "occurred_on" | "event_date" | "kind" | "origin_scope"> & { readonly open: boolean }) | undefined,
+  rb: (Pick<RecallRow, "said_by" | "status" | "occurred_on" | "event_date" | "kind" | "origin_scope"> & { readonly open: boolean }) | undefined,
+): boolean {
+  const seq = (t: string | null): string => (t ?? "").toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(" ") ?? "";
+  if (ra === undefined || rb === undefined) return false;
+  if (ra.said_by !== rb.said_by || ra.status !== rb.status || ra.occurred_on !== rb.occurred_on || ra.event_date !== rb.event_date) return false;
+  // Nor another kind, another folder, or one still open beside one that is not.
+  if (ra.kind !== rb.kind || ra.origin_scope !== rb.origin_scope || ra.open !== rb.open) return false;
+  return seq(a.body).length > 0 && seq(a.body) === seq(b.body) && seq(a.title) === seq(b.title);
+}
+
+/**
+ * A linked pair on one page sits together: each result's "same as" partners
+ * right after it (S2). Within the page only, so every page holds the same ids
+ * whatever depth the walk went to, and no id is shown on two pages.
+ */
+function sameTogether<T extends { readonly id: string }>(page: readonly T[], sameOf: ReadonlyMap<string, readonly SameLink[]>): T[] {
+  if (sameOf.size === 0) return [...page];
+  const byId = new Map(page.map((c) => [c.id, c] as const));
+  const placed = new Set<string>();
+  const ordered: T[] = [];
+  for (const c of page) {
+    if (placed.has(c.id)) continue;
+    placed.add(c.id);
+    ordered.push(c);
+    for (const l of sameOf.get(c.id) ?? []) {
+      const p = byId.get(l.other);
+      if (p === undefined || placed.has(p.id)) continue;
+      placed.add(p.id);
+      ordered.push(p);
+    }
+  }
+  return ordered;
+}
+
+/** A result's "same as" lines (S2), each naming the other memory only when this asker may see it. */
+function withSameLinks(
+  item: FactItem,
+  links: readonly SameLink[],
+  folded: readonly string[],
+  shown: ReadonlySet<string>,
+  rowOf: (id: string) => RecallRow | undefined,
+): FactItem {
+  if (links.length === 0) return item;
+  const lines: string[] = [];
+  for (const id of folded) {
+    const r = rowOf(id);
+    if (r === undefined) continue;
+    const seat = r.origin_session === null ? "another session" : `session ${r.origin_session.slice(0, 8)}`;
+    lines.push(`also heard via ${seat}, same words · ${id}`);
+  }
+  for (const l of links) {
+    if (folded.includes(l.other) || rowOf(l.other) === undefined) continue;
+    lines.push(shown.has(l.other) ? `same as ${l.other} (both shown)` : `same as ${l.other} (open by id)`);
+  }
+  return lines.length === 0 ? item : { ...item, standing: [...item.standing, ...lines] };
 }
 
 function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
@@ -1551,6 +1674,29 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
   };
   const kept: Candidate[] = [];
   const keptLikeness: Likeness[] = [];
+  // "SAME AS" LINKS (S2, 2026-12-20): both memories stay, and a link never
+  // hides words. A matched memory linked to a result already kept is never
+  // left out as a near-duplicate: it is a result of its own, each marked
+  // "same as", and the two sit together when they fall on one page
+  // (`sameTogether`). Only a true near-copy folds (`sameWordsExactly`): the
+  // same words in the same order, the same title, speaker, status and dates;
+  // it is named under the result ("also heard via"), its words being there.
+  const sameOf = safe(() => store.sameLinksOf(main.map((c) => c.id)), new Map<string, SameLink[]>());
+  const keptIds = new Set<string>();
+  /** What a fold compares beside the words: the row's facts and whether it is an open item. */
+  const foldFacts = (id: string): (RecallRow & { readonly open: boolean }) | undefined => {
+    const r = rows.get(id);
+    if (r === undefined) return undefined;
+    let open = false;
+    try {
+      open = (JSON.parse(store.row(id)?.meta ?? "{}") as Record<string, unknown>)["unresolved"] === true;
+    } catch {
+      open = false;
+    }
+    return { ...r, open };
+  };
+  /** Result id -> the linked near-copies folded under it. */
+  const foldedUnder = new Map<string, string[]>();
   let duplicates = 0;
   let unreadable = 0;
   // This page and its title tail (`FACTS_TAIL_SIZE`; 2026-10-20, from the
@@ -1568,12 +1714,37 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
       continue;
     }
     const toks = likeness(doc);
+    const partner = (sameOf.get(c.id) ?? []).find((l) => keptIds.has(l.other));
+    if (partner !== undefined) {
+      const other = read(partner.other);
+      if (other !== null && sameWordsExactly(other, doc, foldFacts(partner.other), foldFacts(c.id))) {
+        // The original (the earlier written) is the head; the later telling is named under it.
+        const k = partner.other;
+        const at = (id: string): number => rows.get(id)?.created_at ?? 0;
+        const i = kept.findIndex((x) => x.id === k);
+        if (i >= 0 && at(c.id) < at(k)) {
+          kept[i] = c;
+          keptIds.delete(k);
+          keptIds.add(c.id);
+          foldedUnder.set(c.id, [k, ...(foldedUnder.get(k) ?? [])]);
+          foldedUnder.delete(k);
+        } else {
+          foldedUnder.set(k, [...(foldedUnder.get(k) ?? []), c.id]);
+        }
+        continue;
+      }
+      kept.push(c);
+      keptLikeness.push(toks);
+      keptIds.add(c.id);
+      continue;
+    }
     if (keptLikeness.some((k) => alike(k, toks) >= FACTS_NEAR_DUPLICATE)) {
       duplicates += 1;
       continue;
     }
     kept.push(c);
     keptLikeness.push(toks);
+    keptIds.add(c.id);
   }
   const matched = kept.length + (main.length - walked);
   if (unreadable > 0) blocked("unreadable");
@@ -1581,7 +1752,7 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
   if (weak > 0) blockedBy["weak"] = weak;
   if (outside > 0) blockedBy["outside-window"] = outside;
 
-  const shown = kept.slice((page - 1) * FACTS_PAGE_SIZE, page * FACTS_PAGE_SIZE);
+  const shown = sameTogether(kept.slice((page - 1) * FACTS_PAGE_SIZE, page * FACTS_PAGE_SIZE), sameOf);
   const pages = Math.max(1, Math.ceil(matched / FACTS_PAGE_SIZE));
   // Faded among the matched: those kept, and those past the walk (not yet
   // checked for near-duplicates, as `matched` counts them).
@@ -1593,8 +1764,15 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
    * a list never shows it (review of #323).
    */
   const canName = (id: string): boolean => !denied.has(id);
+  const shownIds = new Set(shown.map((c) => c.id));
   const memories = shown.map((c) =>
-    factItem(ctx, c, rows.get(c.id) as RecallRow, read(c.id) as { title: string | null; body: string }, pairs, w.tokens, w.weights, today, zone, window, canName, fadedIds.has(c.id), dueLine(rows.get(c.id) as RecallRow, c.timeBy)),
+    withSameLinks(
+      factItem(ctx, c, rows.get(c.id) as RecallRow, read(c.id) as { title: string | null; body: string }, pairs, w.tokens, w.weights, today, zone, window, canName, fadedIds.has(c.id), dueLine(rows.get(c.id) as RecallRow, c.timeBy)),
+      sameOf.get(c.id) ?? [],
+      foldedUnder.get(c.id) ?? [],
+      shownIds,
+      (id) => (canName(id) && rows.has(id) ? rows.get(id) : undefined),
+    ),
   );
   // ── the best of what came before the window (TW1, 2026-12-02) ─────────
   // A window that filters keeps its few best matches from BEFORE it in sight:
@@ -1832,12 +2010,13 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
   const tail: FactTailItem[] = kept.slice(page * FACTS_PAGE_SIZE, page * FACTS_PAGE_SIZE + FACTS_TAIL_SIZE).map((c) => {
     const r = rows.get(c.id) as RecallRow;
     const doc = read(c.id) as { title: string | null; body: string };
-    const title = r.title ?? doc.title;
+    const title = shownTitle(r.title ?? doc.title);
     const journal = r.type === "episode";
     const event = journal ? null : (r.occurred_on ?? null);
     // As `factItem` reads it: changed over, and a head after it, named when it may be.
     const over = pairs.some((p) => p.state === "settled" && p.how === "changed" && p.over === c.id && p.holds !== null);
-    const head = over ? headOf(store, c.id) : null;
+    const after = over ? labelHead(store, c.id) : null;
+    const head = after?.id ?? null;
     // Taken by its reminder date: that date, said as one (`due 10-15`), not when it was learned.
     const dueOn = c.timeBy === "due" ? (dueLine(r, c.timeBy)?.date ?? null) : null;
     return {
@@ -1847,7 +2026,7 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
       ...(dueOn === null ? {} : { due: true as const }),
       journal,
       faded: fadedIds.has(c.id),
-      ...(head === null ? {} : { now: canName(head) ? head : "a later version", ...(foldedOverIn(pairs, c.id, head) ? { folded: true as const } : {}) }),
+      ...(head === null ? {} : { now: canName(head) ? head : "a later version", ...(after?.faded === true ? { nowFaded: true as const } : after?.folded === true ? { folded: true as const } : {}) }),
     };
   });
 
@@ -1877,7 +2056,7 @@ export function factsRecall(ctx: FactsContext, question: string, opts: { page?: 
       const on = due(r);
       if (on === null) continue;
       const shape = dueLine(r, "due");
-      const title = r.title !== null && r.title.trim().length > 0 ? r.title : (read(id)?.body ?? "");
+      const title = r.title !== null && r.title.trim().length > 0 ? (shownTitle(r.title) ?? r.title) : (read(id)?.body ?? "");
       found.push({ id, line: plainLine(title, FACTS_ALSO_DUE_TITLE_CHARS), due: on, ...(shape?.every === undefined ? {} : { every: shape.every }) });
     }
     // A day first, by date; a month or a range after, by its first day (review
@@ -1968,13 +2147,15 @@ function factItem(
       chapter = { n: best + 1, of: all.length };
     }
   }
-  const flat = text.replace(/^[ \t]*#{1,6}[ \t]+/gm, "").replace(/\s+/g, " ").trim();
+  const flat = flattenKeepingBreaks(text.replace(/^[ \t]*#{1,6}[ \t]+/gm, ""));
   // The part the question's words reach, when that is past the head (QX1).
   // Whole up to `FACTS_WHOLE_CHARS`, a journal chapter 300 (LC1); the 300
   // excerpt kept beside a longer one for an answer short of room.
-  const excerpt = focusExcerpt(flat, weights, journal ? RECALL_EXCERPT_CHARS : FACTS_WHOLE_CHARS, row.title ?? doc.title);
-  const body = excerpt.text;
-  const short = body.length > RECALL_EXCERPT_CHARS ? focusExcerpt(flat, weights, RECALL_EXCERPT_CHARS, row.title ?? doc.title) : null;
+  const excerpt = focusWithRequest(flat, weights, journal ? RECALL_EXCERPT_CHARS : FACTS_WHOLE_CHARS, row.title ?? doc.title);
+  const body = unbroken(excerpt.text);
+  const short = !journal && body.length > RECALL_EXCERPT_CHARS ? focusWithRequest(flat, weights, RECALL_EXCERPT_CHARS, row.title ?? doc.title) : null;
+  // And those between them: made from the whole words like the others, never cut from the 700, which may hold its match past 600.
+  const middle = journal ? [] : FACTS_MIDDLE_CHARS.filter((n) => flat.length > n).map((n) => [n, cutOf(focusWithRequest(flat, weights, n, row.title ?? doc.title))] as const);
   const parts = provenanceParts(store, c.id, ctx.sessionId, ctx.counterpart.spans);
   const learned = learnedOf(row, zone);
   const lastWritten = journal && row.updated_at !== null ? localDate(row.updated_at, zone) : null;
@@ -2047,15 +2228,17 @@ function factItem(
     }
   }
   // "now" names the END of the chain, the memory recall's standing, a write's
-  // neighbours and the dream's bundles name (`recall/standing.ts#headOf`): on
-  // A→B→C, A reads now C, not B. `headOf` also decides whether it is earlier
-  // at all, as it does there — re-affirmed, or nothing live after it, it stands.
+  // neighbours and the dream's bundles name (`recall/standing.ts#labelHead`): on
+  // A→B→C, A reads now C, not B. `labelHead` also decides whether it is earlier
+  // at all, as it does there, and names a replacement since forgotten as faded.
   let folded = false;
+  let nowFaded = false;
   if (changedOver) {
-    const head = headOf(store, c.id);
-    if (head !== null) {
-      now = canName(head) ? head : "a later version";
-      folded = foldedOverIn(pairs, c.id, head);
+    const after = labelHead(store, c.id);
+    if (after !== null) {
+      now = canName(after.id) ? after.id : "a later version";
+      nowFaded = after.faded;
+      folded = after.folded;
     }
   }
   // Matched earlier memories first, the best match first (2026-11-14: two
@@ -2079,7 +2262,7 @@ function factItem(
   // one should find it here), then the latest corrected.
   wrong.sort((a, b) => b.reached - a.reached || (b.corrected ?? "").localeCompare(a.corrected ?? "") || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const correctedShown = wrong.slice(0, FACTS_CORRECTED_SHOWN).map(({ text, learned, corrected: on, id }) => ({ text, learned, corrected: on, id }));
-  const title = row.title ?? doc.title;
+  const title = shownTitle(row.title ?? doc.title);
   const block = blockOf(text);
   return {
     id: c.id,
@@ -2091,7 +2274,13 @@ function factItem(
     ...(chapter === undefined ? {} : { chapter }),
     body,
     ...(excerpt.focus === undefined ? {} : { focus: excerpt.focus }),
-    ...(short === null ? {} : { short: short.focus === undefined ? { body: short.text } : { body: short.text, focus: short.focus } }),
+    ...(excerpt.mid === true ? { mid: true as const } : {}),
+    ...(excerpt.match === undefined || excerpt.text.length === flat.length ? {} : { match: excerpt.match }),
+    ...(excerpt.asked === undefined ? {} : { asked: unbroken(excerpt.asked) }),
+    ...(flat.length > excerpt.text.length && flat.length <= mostShown(FACTS_WHOLE_CHARS) + FACTS_FILL_CHARS + REQUEST_CHARS ? { full: unbroken(flat) } : {}),
+    ...(short === null ? {} : { short: cutOf(short) }),
+    ...(middle.length === 0 ? {} : { middle: Object.fromEntries(middle) }),
+    wordChars: flat.length,
     bodyChars: doc.body.length,
     whole: body.length === flat.length && chapter === undefined,
     ...(block === null ? {} : { block }),
@@ -2112,13 +2301,24 @@ function factItem(
     where: parts?.where ?? null,
     who: parts?.who ?? null,
     current: now === undefined,
-    ...(now === undefined ? {} : { now, ...(folded ? { folded: true as const } : {}) }),
+    ...(now === undefined ? {} : { now, ...(nowFaded ? { nowFaded: true as const } : {}), ...(folded ? { folded: true as const } : {}) }),
     earlier: earlier.slice(0, FACTS_EARLIER_SHOWN),
     earlierMore: earlier.slice(FACTS_EARLIER_SHOWN).filter((e) => e.folded !== true).length,
     ...(earlier.slice(FACTS_EARLIER_SHOWN).some((e) => e.folded === true) ? { partsMore: earlier.slice(FACTS_EARLIER_SHOWN).filter((e) => e.folded === true).length } : {}),
     corrected,
     ...(correctedShown.length === 0 ? {} : { correctedShown }),
     standing: standing.slice(0, 2),
+    // A RULE OR FACT THAT HOLDS UNTIL SOMETHING (FL3): said on its fact line, so the reader can check it still holds.
+    ...((): { holdsUntil?: string; holdsEnded?: string } => {
+      const h = journal ? null : safe(() => holdsUntilOf(JSON.parse(store.row(row.id)?.meta ?? "{}") as Record<string, unknown>), null);
+      if (h === null) return {};
+      const ended = safe(() => holdsMayHaveEnded(store).get(row.id) ?? null, null);
+      // A date in words is said as the day it named, read against the day it was written (F7):
+      // the door read it the same way, so this is the date the reminder got.
+      const on = learned === null ? null : safe(() => holdsUntilDate(h, learned, zone), null);
+      const shown = on === null || h.replace(/^(?:until|till|through|by)\s+/iu, "").trim() === on ? {} : { holdsUntilOn: on };
+      return { holdsUntil: h, ...shown, ...(ended === null ? {} : { holdsEnded: ended }) };
+    })(),
     ways: (["words", "meaning", "subject", "session", "time"] as const).filter((x) => c.ways.has(x)),
     ...(c.timeBy === undefined ? {} : { timeBy: c.timeBy }),
     score: Math.round(c.score * 1000) / 1000,
@@ -2269,7 +2469,7 @@ function sameWords(a: string, b: string): boolean {
  * who said it and when, earlier and corrected versions, then the words — left
  * out when the head line already said them whole (`sameWords`).
  */
-function itemLines(m: FactItem, i: number | "-", today: string, excerptChars: number, time: string | undefined, window: DayWindow | null): string[] {
+function itemLines(m: FactItem, i: number | "-", today: string, excerptChars: number, fill: boolean, time: string | undefined, window: DayWindow | null): string[] {
   const out: string[] = [];
   const mark = m.journal ? "[journal] " : "";
   const ch = m.chapter === undefined ? "" : ` (chapter ${String(m.chapter.n)} of ${String(m.chapter.of)})`;
@@ -2298,8 +2498,8 @@ function itemLines(m: FactItem, i: number | "-", today: string, excerptChars: nu
     const who = m.who === null ? "" : ` · ${m.who}`;
     // Said only when it isn't the learned day (review of #958): the same day twice says nothing.
     const updated = m.updated === undefined || m.updated === m.learned ? "" : ` · updated ${shortDate(m.updated, today)}`;
-    const standing = m.current ? "CURRENT" : m.folded === true ? `folded into ${m.now ?? "?"}` : `earlier — now ${m.now ?? "?"}`;
-    const extra = m.standing.length === 0 ? "" : ` · ${m.standing.join(" · ")}`;
+    const standing = m.current ? "CURRENT" : m.nowFaded === true ? `earlier — its replacement ${m.now ?? "?"} has faded` : m.folded === true ? `folded into ${m.now ?? "?"}` : `earlier — now ${m.now ?? "?"}`;
+    const extra = `${m.standing.length === 0 ? "" : ` · ${m.standing.join(" · ")}`}${m.holdsUntil === undefined ? "" : ` · ${holdsWords(m.holdsUntil)}${m.holdsUntilOn === undefined ? "" : ` (${shortDate(m.holdsUntilOn, today)})`}${m.holdsEnded === undefined ? "" : ` (the night read that it may have happened, ${shortDate(m.holdsEnded, today)})`}`}`;
     const by = m.timeBy === "learned" && m.occurredOn === null ? " (in the window by this date)" : "";
     const at = time === undefined ? "" : ` ${time}`;
     out.push(`   learned ${m.learned === null ? "date unknown" : `${shortDate(m.learned, today)}${at}`}${by}${where}${who}${updated} · ${standing}${extra}`);
@@ -2333,16 +2533,40 @@ function itemLines(m: FactItem, i: number | "-", today: string, excerptChars: nu
   // The head line stays — rank, id and ways ride on it. A title that is only
   // the start of the words keeps them.
   if (!m.journal && m.whole && m.block === undefined && sameWords(m.line, m.body)) return out;
-  // A focused excerpt cut shorter stays on its span (QX1). Stepped back to
-  // 300 or below, the 300 excerpt is the start (LC1), as it was before 700.
-  const from = m.short !== undefined && excerptChars <= RECALL_EXCERPT_CHARS ? m.short : m;
-  const words = from.body.length <= excerptChars ? from.body : from.focus === undefined ? cutExcerpt(from.body, excerptChars) : refocus(from.body, from.focus, excerptChars);
+  const { words, cut, mid, asked } = shownAt(m, excerptChars, fill);
   // The verbatim trial (2026-10-11): a list or a table kept word for word is
   // flattened into the excerpt; saying it is there tells a reader the rest is
   // worth the read by id.
-  const block = m.block !== undefined && (!m.whole || words !== m.body) ? ` (${m.block}; read whole by id)` : "";
-  out.push(`   ${words}${block}`);
+  const block = m.block !== undefined && words !== m.full && (!m.whole || words !== m.body) ? ` (${m.block}; read whole by id)` : "";
+  // What is left out, said in words (2026-12-22; the id is on the head line): "…" by
+  // itself was passed over, and half a confidence passed on. At 0 no words
+  // are shown at all, and the foot says how to read them.
+  const left = cut > 0 && excerptChars > 0 ? ` ${leftOut(cut, mid)}` : "";
+  // A list closed after a whole item still goes on: "…" says so in front of its label.
+  const on = block.length > 0 && cut > 0 && !words.endsWith("…") ? "…" : "";
+  out.push(`   ${words}${on}${block}${left}${asked === undefined ? "" : ` ${asked}`}`);
   return out;
+}
+
+/**
+ * A result's words at one step of the answer's room, how many of its characters
+ * they leave out, and whether they stop inside a sentence. At 700, 600, 500
+ * and 300 the excerpt made for that room (LC1); below that, the 300 one cut again around
+ * its match (QX1). By the step, never by the length: an excerpt
+ * runs past its step to finish a sentence. `fill`: a memory with little left is
+ * shown whole. `asked`: a request the words shown leave out.
+ */
+function shownAt(m: FactItem, excerptChars: number, fill: boolean): { readonly words: string; readonly cut: number; readonly mid: boolean; readonly asked?: string } {
+  const from: ItemCut = (excerptChars <= RECALL_EXCERPT_CHARS ? m.short : m.middle?.[excerptChars]) ?? m;
+  const at: FocusedExcerpt = excerptChars >= RECALL_EXCERPT_CHARS ? { text: from.body, ...(from.mid === true ? { mid: true } : {}) } : refocus(from.body, from.focus, excerptChars, from.mid === true, from.match);
+  if (at.text.length === m.wordChars && at.mid !== true) return { words: at.text, cut: 0, mid: false };
+  // Its own marks aren't the memory's words.
+  const marks = (from.focus === undefined ? 0 : 3) + (at.text.endsWith("…") ? 1 : 0);
+  // Below 300 the words are cut from the 300 ones: a request those held, or came with, is still said.
+  const asked = excerptChars < 20 ? null : ((excerptChars < RECALL_EXCERPT_CHARS ? requestLeftOut(at.text, from.body, (at.focus ?? at.match)?.start) : null) ?? (from.asked === undefined || at.text.includes(from.asked) ? null : from.asked));
+  const cut = Math.max(1, m.wordChars - at.text.length + marks - (asked === null ? 0 : asked.length));
+  if (fill && excerptChars > 0 && m.full !== undefined && cut < FACTS_FILL_CHARS) return { words: m.full, cut: 0, mid: false };
+  return { words: at.text, cut, mid: at.mid === true, ...(asked === null ? {} : { asked }) };
 }
 
 /** List items and table rows: a line led by a bullet or a number, or a line between pipes. */
@@ -2441,6 +2665,7 @@ export function renderFactsShown(r: FactsResult): {
   const steps: readonly (readonly [number, boolean, boolean, boolean, boolean])[] = [
     [FACTS_WHOLE_CHARS, true, true, true, true],
     [FACTS_WHOLE_CHARS, true, true, true, false],
+    ...FACTS_MIDDLE_CHARS.map((n) => [n, true, true, true, false] as const),
     [RECALL_EXCERPT_CHARS, true, true, true, false],
     [RECALL_EXCERPT_CHARS, true, false, true, false],
     [RECALL_EXCERPT_CHARS, true, false, false, false],
@@ -2454,7 +2679,9 @@ export function renderFactsShown(r: FactsResult): {
   for (const [excerpt, withTail, withAlso, withBefore, withEdge] of steps) {
     // Without anything the open end added, the second step is the first again.
     if (!withEdge && !edges && excerpt === FACTS_WHOLE_CHARS) continue;
-    const text = renderAt(r, r.today, excerpt, withTail, withAlso, withBefore, withEdge);
+    // Memories with little left shown whole, where that fits; it costs no step.
+    const filled = renderAt(r, r.today, excerpt, true, withTail, withAlso, withBefore, withEdge);
+    const text = filled.length <= RECALL_RESULT_CHARS ? filled : renderAt(r, r.today, excerpt, false, withTail, withAlso, withBefore, withEdge);
     if (text.length <= RECALL_RESULT_CHARS || excerpt === 0) {
       const shown = withBefore ? items.filter((m) => withEdge || m.edge !== true) : [];
       return {
@@ -2482,7 +2709,7 @@ function tailLines(r: FactsResult, today: string): string[] {
   const out = [`next ${String(r.tail.length)}, titles only (open any by id):`];
   r.tail.forEach((t, i) => {
     const date = t.date === null ? "" : ` · ${t.due === true ? "due " : ""}${shortDate(t.date, today)}`;
-    const earlier = t.now === undefined ? "" : `${earlierMark(t.now, t.folded === true)}: `;
+    const earlier = t.now === undefined ? "" : `${earlierMark(t.now, t.folded === true, t.nowFaded === true)}: `;
     out.push(`${String(first + i + 1)}. ${t.journal ? "[journal] " : ""}${earlier}${t.line} · ${t.id}${date}${t.faded ? " · faded" : ""}`);
   });
   return out;
@@ -2521,7 +2748,7 @@ function alsoDueLines(r: FactsResult, today: string): string[] {
  *      you said · done · happened 2034-05-06
  *      …
  */
-function beforeLines(r: FactsResult, today: string, excerpt: number, withEdge = true): string[] {
+function beforeLines(r: FactsResult, today: string, excerpt: number, fill: boolean, withEdge = true): string[] {
   const b = (r.fromBefore?.items ?? []).filter((m) => withEdge || m.edge !== true);
   if (b.length === 0) return [];
   const of = Math.max(b.length, r.fromBefore?.of ?? 0);
@@ -2536,11 +2763,11 @@ function beforeLines(r: FactsResult, today: string, excerpt: number, withEdge = 
         : `outside the window, from before it (the best ${String(b.length)} of ${String(of)}; not in the time asked):`,
   ];
   // What the open end added past TW1's picks is shown at 300 (HR2, after LC1).
-  for (const m of b) out.push(...itemLines(m, "-", today, m.edge === true ? Math.min(excerpt, RECALL_EXCERPT_CHARS) : excerpt, undefined, null));
+  for (const m of b) out.push(...itemLines(m, "-", today, m.edge === true ? Math.min(excerpt, RECALL_EXCERPT_CHARS) : excerpt, fill, undefined, null));
   return out;
 }
 
-function renderAt(r: FactsResult, today: string, excerpt: number, withTail = true, withAlso = true, withBefore = true, withEdge = true): string {
+function renderAt(r: FactsResult, today: string, excerpt: number, fill: boolean, withTail = true, withAlso = true, withBefore = true, withEdge = true): string {
   const lines: string[] = [];
   const first = (r.page - 1) * FACTS_PAGE_SIZE;
   const shown = r.memories.length;
@@ -2603,7 +2830,7 @@ function renderAt(r: FactsResult, today: string, excerpt: number, withTail = tru
     lines.push(`${String(r.duplicates)} near-duplicate${r.duplicates === 1 ? "" : "s"} of a result shown left out`);
   }
   const also = withAlso ? alsoDueLines(r, today) : [];
-  const earlier = withBefore ? beforeLines(r, today, excerpt, withEdge) : [];
+  const earlier = withBefore ? beforeLines(r, today, excerpt, fill, withEdge) : [];
   if (r.matched === 0 && earlier.length === 0) {
     lines.push("");
     lines.push("Nothing matched. Try the words the memory itself would use, a person or project it names, or a wider time.");
@@ -2627,7 +2854,7 @@ function renderAt(r: FactsResult, today: string, excerpt: number, withTail = tru
       lines.push("", `${insideIds.size === 0 ? "nothing" : "nothing more"} inside the time asked; outside it, ranked by match:`);
     }
     lines.push("");
-    lines.push(...itemLines(m, first + i + 1, today, excerpt, times.get(m.id), asked));
+    lines.push(...itemLines(m, first + i + 1, today, excerpt, fill, times.get(m.id), asked));
   });
   if (earlier.length > 0) lines.push("", ...earlier);
   const tail = withTail ? tailLines(r, today) : [];
@@ -2639,11 +2866,16 @@ function renderAt(r: FactsResult, today: string, excerpt: number, withTail = tru
   lines.push("");
   const foot: string[] = [];
   // A memory whole at 700 but stepped back for room is cut, and says so (LC1).
-  const cut = (m: FactItem): boolean => !m.whole || m.body.length > excerpt;
-  const cutBefore = (m: FactItem): boolean => !m.whole || m.body.length > (m.edge === true ? Math.min(excerpt, RECALL_EXCERPT_CHARS) : excerpt);
+  const cut = (m: FactItem): boolean => m.chapter !== undefined || shownAt(m, excerpt, fill).cut > 0;
+  const cutBefore = (m: FactItem): boolean => m.chapter !== undefined || shownAt(m, m.edge === true ? Math.min(excerpt, RECALL_EXCERPT_CHARS) : excerpt, fill).cut > 0;
   if (r.memories.some(cut) || tail.length > 0 || shownBefore.some(cutBefore)) foot.push(`read any whole with ids: [...] (up to ${String(RECALL_MAX_IDS)})`);
   if (r.page < r.pages) foot.push(`page: ${String(r.page + 1)} for the next`);
   if (foot.length > 0) lines.push(`${foot.join(" · ")}.`);
   if (r.memories.some((m) => m.journal) || (tail.length > 0 && r.tail.some((t) => t.journal)) || shownBefore.some((m) => m.journal)) lines.push(FACTS_JOURNAL_GLOSS);
   return lines.join("\n").trimEnd();
+}
+
+/** "holds until <phrase>", or "holds <phrase>" when the phrase already says until, till, through or by (FL3). */
+export function holdsWords(phrase: string): string {
+  return /^(?:until|till|through|by)\b/iu.test(phrase.trim()) ? `holds ${phrase.trim()}` : `holds until ${phrase.trim()}`;
 }
