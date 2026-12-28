@@ -1,4 +1,6 @@
 /** The composition root's option, input and report shapes (moved out of `counterpart.ts`, 2026-10-11). */
+import type { FolderOn } from "./dream/slices.js";
+import type { StartCardsShown } from "./person-cards-start.js";
 import type { FlushReport } from "./associate/index.js";
 import type { MintResult } from "./mint.js";
 import type { ReaderSelf } from "./reader-note.js";
@@ -412,7 +414,17 @@ export interface CounterpartOptions extends Stance {
 }
 
 /** What `wake()` returns: the bundle, plus what the host told us about itself. */
+/** What a host says to have person cards at a start (`person-cards-start.ts`). */
+export interface CardsAtStart {
+  /** The folder setting, so a closed folder's facts stay out. */
+  readonly foldersOn?: FolderOn;
+  /** The most bytes the wake may come to before its spare room is someone else's: a reminder the host puts beside it. */
+  readonly ceiling?: number;
+}
+
 export interface WakeOutcome extends WakeResult {
+  /** The person cards this wake carries, for the host to record at delivery; absent when it has none. */
+  readonly cards?: StartCardsShown;
   /** The ceiling this brain will compose to, or null if none was ever reported. */
   readonly budgetBytes: number | null;
   /**
@@ -458,6 +470,8 @@ export interface WakeOutcome extends WakeResult {
  * non-host caller (the dashboard, replay, the CLI) wants.
  */
 export interface WakeHere {
+  /** Person cards at the start (`people.cards.show` = `named-and-start`); absent, none, and the wake is as it was. */
+  readonly cards?: CardsAtStart;
   /** The canonical directory this session opened in. */
   readonly scope?: string;
   /**
@@ -516,6 +530,12 @@ export interface WakeHere {
    * as before. `session_end`'s handoff field is unchanged.
    */
   readonly withoutHandoffs?: boolean;
+  /**
+   * ONLY DATES THAT ARE THIS READER'S (2026-12-26, another local app's chat): the wake put together at a start
+   * leaves another folder's work out of "Coming up", by the rule its plain reminders already follow
+   * (`Counterpart#plainAway`). The newer shape does so for every reader. Absent: as before.
+   */
+  readonly ownDatesOnly?: boolean;
 }
 
 /** One session in the host's registry, as `WakeHere.sessions` hands it. */
@@ -579,6 +599,11 @@ export interface DepositFacts {
    *  memory or an open item (2026-11-19; W1, 2026-12-20,
    *  `counterpart-deposit.ts#carryFacts`). Absent otherwise. */
   readonly planDropped?: MemoryStatus;
+  /** The revised memory's `occurredOn`, not carried onto an update told on a
+   *  later day (2026-12-26, `counterpart-deposit.ts#carryFacts`). Absent otherwise. */
+  readonly dateDropped?: string;
+  /** The memory that holds that date, or the one an undated memory revised here had left it on (none: the date was taken off); and whether `done` was carried, not sent. */
+  readonly dateLeft?: { readonly on?: string; readonly doneCarried: boolean };
 }
 
 export interface DepositContext {

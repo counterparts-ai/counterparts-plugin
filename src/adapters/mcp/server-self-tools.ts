@@ -6,7 +6,7 @@ import { joinStillStands } from "../../core/dream/project-ask.js";
 import { RECALL_MAX_IDS } from "./deliberate.js";
 import { ID_KEYS } from "../../core/fit/index.js";
 import type { AliasMap } from "../../core/fit/index.js";
-import { DREAMING_SETTINGS, NIGHT_RUN_FINISHES, applyTagsAnswer, askTags, nightNext, nightOrder, renderTagsBundle } from "../../core/dream/index.js";
+import { DREAMING_SETTINGS, NIGHT_RUN_FINISHES, applyTagsAnswer, askTags, cardsUndoneLine, nightNext, nightOrder, renderTagsBundle } from "../../core/dream/index.js";
 import type { DreamingSetting, NightPart } from "../../core/dream/index.js";
 import {
   NIGHT_WRITER_TOOL,
@@ -20,7 +20,7 @@ import {
 import type { TraceInput } from "../../core/self/page.js";
 import type { PageWriterMode, PageWriterRun } from "../../core/self/index.js";
 import { namedSetDowns } from "../../core/self/index.js";
-import { setDownNote } from "../../core/self/set-down.js";
+import { isSetDownRow, setDownNote } from "../../core/self/set-down.js";
 import type { ToolResult } from "./server-options.js";
 import { DREAMING_OFF_REFUSAL, dreamHow, dreamLaunchHowFor, PAGE_REFUSAL_DETAIL, pageLaneAnswer, pageRoomAnswer, reflectLaunchHowFor, settingSaidFor } from "./server-words.js";
 import type { McpServer } from "./server.js";
@@ -45,7 +45,7 @@ export function dreamTool(server: McpServer, args: Record<string, unknown>): Too
   if (bound !== null) return bound;
   const session = server.session as string;
   // A SETTING THAT WON'T READ HOLDS THE NIGHT, before anything is claimed or begun.
-  if (phase === "launch" || phase === "writer" || phase === "begin" || phase === "tags") {
+  if (phase === "launch" || phase === "writer" || phase === "begin" || phase === "tags" || phase === "cards") {
     const held = server["nightHeld"]("dream", phase);
     if (held !== null) return held;
   }
@@ -65,6 +65,10 @@ export function dreamTool(server: McpServer, args: Record<string, unknown>): Too
   const tagsChild = (server["env"][NIGHT_CHILD_ENV] ?? "").trim() === "tags";
   if (tagsChild && phase !== "tags") return refused("tags-child", "This is the nightly run's tagging child: only phase \"tags\" is served here.");
   if (!tagsChild && phase === "tags") return refused("night-run-only", "The tags phase is the nightly run's tagging child's alone.");
+  // THE PERSON CARDS' CHILD (2026-12-23), fenced the same, both ways.
+  const cardsChild = (server["env"][NIGHT_CHILD_ENV] ?? "").trim() === "cards";
+  if (cardsChild && phase !== "cards") return refused("cards-child", "This is the nightly run's person cards child: only phase \"cards\" is served here.");
+  if (!cardsChild && phase === "cards") return refused("night-run-only", "The cards phase is the nightly run's own.");
   // THE PAGE WRITER'S OWN CHILD (2026-10-23, `self.PAGE_SPLIT`), fenced as the
   // tagging child is: it holds the dream tool for its `writer` phase alone,
   // and must not begin the dream. While the page is split the dream's child
@@ -139,7 +143,7 @@ export function dreamTool(server: McpServer, args: Record<string, unknown>): Too
             dream: id,
             reversed: out.reversed,
             kept: out.kept,
-            said: `${out.reversed === 0 ? "That dream had nothing left to reverse; it is marked undone." : `Undone: ${String(out.reversed)} change${out.reversed === 1 ? "" : "s"} reversed — merged memories are back as they were, its links and gists are gone.`}${kept} Its journal entry stays, as a record that it happened.`,
+            said: `${out.reversed === 0 ? "That dream had nothing left to reverse; it is marked undone." : `Undone: ${String(out.reversed)} change${out.reversed === 1 ? "" : "s"} reversed — merged memories are back as they were, its links and gists are gone.`}${out.cards === undefined ? "" : ` ${cardsUndoneLine(out.cards)}`}${kept} Its journal entry stays, as a record that it happened.`,
           },
           false,
         );
@@ -335,6 +339,28 @@ export function dreamTool(server: McpServer, args: Record<string, unknown>): Too
             ...(next === null ? {} : { next: `Then: ${next}` }),
           },
           false,
+        );
+      }
+      case "cards": {
+        // PERSON CARDS (2026-12-23, `core/dream/cards.ts`): without an answer, who to write about; with one, written.
+        const run = (server["env"][NIGHT_RUN_ENV] ?? "").trim() || `session:${session}:${at}`;
+        if (args["people"] === undefined && args["confided"] === undefined && args["requests"] === undefined) {
+          const asked = dreams.askCards(run);
+          server["emit"]("mcp.dream", undefined, { phase: "cards", on: asked.on, people: asked.people });
+          return server["result"](
+            { phase, read: asked.read, how: asked.people > 0 ? `Answer in one call: the dream tool with phase "cards", session: ${session}, \`people\`, \`confided\`, \`requests\` and \`keep\`, as your instructions say.` : "Nothing to do tonight." },
+            false,
+          );
+        }
+        // Nothing readable came: say so, and leave tonight's answer still to give.
+        if (!Array.isArray(args["people"]) || args["people"].some((p) => p === null || typeof p !== "object" || Array.isArray(p))) {
+          return refused("people-not-read", "`people` is a list of objects, one for each person: send it again, as a list and not as text. Nothing was written yet.");
+        }
+        const out = dreams.applyCards({ people: args["people"], confided: args["confided"], requests: args["requests"], keep: args["keep"] }, { run, session });
+        server["emit"]("mcp.dream", undefined, { phase: "cards", people: out.people, facts: out.facts, best: out.best, kept: out.kept, refused: out.refused.length });
+        return server["result"](
+          { phase, people: out.people, facts: out.facts, best: out.best, ...(out.refused.length === 0 ? {} : { refused: out.refused.slice(0, 30) }), said: out.on ? "Recorded. That is all tonight." : "Person cards are switched off; nothing was written." },
+          !out.on,
         );
       }
       case "tags": {
@@ -935,7 +961,7 @@ export function selfPageTool(server: McpServer, args: Record<string, unknown>): 
           : keep !== null
             ? summaryRow(server, claimedSession, keep, stood?.run)
             : stood !== null
-              ? { summary: stood.summary, summaryCites: stood.summaryCites, session: stood.session, run: stood.run }
+              ? { summary: stood.summary, summaryCites: stood.summaryCites, drewOnSetDown: stood.apart === "no", session: stood.session, run: stood.run }
               : {}),
       });
     } catch {
@@ -958,7 +984,7 @@ export function selfPageTool(server: McpServer, args: Record<string, unknown>): 
         ? { summaryNotKept: notKept ?? "A day summary is kept with day's end's write only." }
         : !written.written
           ? { summaryNotKept: "The page was not written, so neither was the summary: send it again with the page." }
-          : { summary: { kept: true, about: writerFor.about, chars: charCount(keep.text), cites: keep.cites.length }, ...(keep.refused.length === 0 ? {} : { refusedSummaryCites: keep.refused }) };
+          : { summary: { kept: true, about: writerFor.about, chars: charCount(keep.text), cites: keep.cites.length }, ...refusedCitesAnswer(keep) };
   if (!written.written) {
     // THE CEILING, IN NUMBERS (2026-10-09): a writer told only "past the
     // limit" guesses how much to take out; told both numbers, it tightens
@@ -1056,6 +1082,8 @@ interface DaySummaryArgs {
   readonly cites: readonly string[];
   /** What was sent as a cite and names no memory here, named back. */
   readonly refused: readonly string[];
+  /** Of those, the lines taken off the self page, which a day's summary may not rest on (2026-12-23). */
+  readonly setDown: readonly string[];
   /** Why it is not kept (the switch off, not day's end), or null. */
   readonly notKept: string | null;
   readonly notKeptReason: string;
@@ -1074,7 +1102,7 @@ interface DaySummaryArgs {
  */
 function daySummaryArgs(server: McpServer, sent: string, rawCites: unknown, fromDaysEnd: boolean): DaySummaryArgs {
   const text = sent.trim();
-  const none = { text, cites: [], refused: [], refusal: null };
+  const none = { text, cites: [], refused: [], setDown: [], refusal: null };
   if (!SELF_TUNABLES.DAY_SUMMARY) return { ...none, notKept: "Day summaries are switched off (self.DAY_SUMMARY), so it was not kept.", notKeptReason: "day-summary-off" };
   if (!fromDaysEnd) {
     return { ...none, notKept: "A day summary is day's end's, sent with its closing call in the nightly run (with session: the id its block named); this call is not that, so it was not kept.", notKeptReason: "summary-not-days-end" };
@@ -1104,6 +1132,7 @@ function daySummaryArgs(server: McpServer, sent: string, rawCites: unknown, from
   }
   const cites: string[] = [];
   const refused: string[] = [];
+  const setDown: string[] = [];
   const name = (x: unknown): void => {
     const s = typeof x === "string" ? x : JSON.stringify(x) ?? String(x);
     if (!refused.includes(s)) refused.push(s);
@@ -1120,6 +1149,10 @@ function daySummaryArgs(server: McpServer, sent: string, rawCites: unknown, from
       // A starter memory (S1) is never a day's evidence: the writer is never shown one.
       const row = server.counterpart.store.row(id);
       known = row?.type === "memory" && !isTold(row);
+      if (known && row !== undefined && isSetDownRow(server.counterpart.store, row)) {
+        known = false;
+        setDown.push(x);
+      }
     } catch {
       known = false;
     }
@@ -1127,11 +1160,21 @@ function daySummaryArgs(server: McpServer, sent: string, rawCites: unknown, from
       if (!cites.includes(id)) cites.push(id);
     } else name(x);
   }
-  return { text, cites, refused, notKept: null, notKeptReason: "", refusal: null };
+  return { text, cites, refused, setDown, notKept: null, notKeptReason: "", refusal: null };
+}
+
+/** The summary's cites that were refused, said back; with why, for a line taken off the page. */
+function refusedCitesAnswer(told: DaySummaryArgs): Record<string, unknown> {
+  return {
+    ...(told.refused.length === 0 ? {} : { refusedSummaryCites: told.refused }),
+    ...(told.setDown.length === 0
+      ? {}
+      : { refusedSummaryCitesWhy: `${told.setDown.join(", ")}: taken off your self page, which is no part of what happened that day, so a day's summary can't rest on it. The summary is kept without it, but isn't shown at the start of tomorrow's sessions.` }),
+  };
 }
 
 /** The day summary's fields on the night's row: its words, cites, and the session and run that told it. */
-function summaryRow(server: McpServer, claimedSession: string | null, told: DaySummaryArgs, knownRun?: string): { summary: string; summaryCites: readonly string[]; session?: string; run?: string } {
+function summaryRow(server: McpServer, claimedSession: string | null, told: DaySummaryArgs, knownRun?: string): { summary: string; summaryCites: readonly string[]; drewOnSetDown: boolean; session?: string; run?: string } {
   const session = claimedSession ?? server.session ?? "";
   let run = knownRun ?? "";
   try {
@@ -1139,7 +1182,7 @@ function summaryRow(server: McpServer, claimedSession: string | null, told: DayS
   } catch {
     run = "";
   }
-  return { summary: told.text, summaryCites: told.cites, ...(session === "" ? {} : { session }), ...(run === "" ? {} : { run }) };
+  return { summary: told.text, summaryCites: told.cites, drewOnSetDown: told.setDown.length > 0 || server["askedOffUnknown"], ...(session === "" ? {} : { session }), ...(run === "" ? {} : { run }) };
 }
 
 /** What `daysEndAlone` writes as the row's detail, and how `daysEndStood` knows its row. */
@@ -1211,7 +1254,7 @@ function daysEndAlone(
       answered: "nothing-to-say",
       about: input.writerFor.about,
       summary: { kept: true, about: input.writerFor.about, chars: charCount(input.told.text), cites: input.told.cites.length },
-      ...(input.told.refused.length === 0 ? {} : { refusedSummaryCites: input.told.refused }),
+      ...refusedCitesAnswer(input.told),
       said: `The page stands as it is, and ${input.writerFor.about} is told.`,
     },
     false,

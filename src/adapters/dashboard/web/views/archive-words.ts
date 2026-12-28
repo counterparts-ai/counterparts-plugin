@@ -11,7 +11,7 @@
  * too — so the home tile and the census cannot disagree.
  */
 import { CORRECTED_REASON, PRESSURE_UNDONE_REASON } from "../../../../core/reconsolidation.js";
-import { DREAM_MERGE_REASON, DREAM_UNDONE_REASON } from "../../../../core/dream/index.js";
+import { CARD_FACT_REASON, CARD_UNDONE_REASON, DREAM_MERGE_REASON, DREAM_UNDONE_REASON } from "../../../../core/dream/index.js";
 import { EPISODE_REGROWN_REASON, LEAVING, REMOVED_BY_OWNER, leftAs } from "../../../../core/leaving.js";
 import { SUMMARY_DUPLICATE_REASON } from "../../../../core/self/summaries.js";
 import { MENTION_CUT_REASON } from "../../../../core/self/mentions.js";
@@ -44,6 +44,9 @@ function groupOf(reason: string): ArchiveGroup {
   return group;
 }
 
+/** A corrected memory whose correction was erased since: no newer one holds. */
+export const CORRECTION_ERASED = "corrected — the correction was erased; this one stays readable";
+
 /** EVERY `archived_reason` the code writes, in the order the health bar draws them. */
 export const ARCHIVE_WORDS: readonly ArchiveReasonWords[] = [
   { reason: "handoff-cleared", many: "old handoff notes cleared", one: "old handoff note cleared", group: groupOf("handoff-cleared") },
@@ -61,6 +64,8 @@ export const ARCHIVE_WORDS: readonly ArchiveReasonWords[] = [
   { reason: SCHEMA_TUNABLES.FADE_REASON, many: "faded from use", one: "faded away — nothing mentions it any more", group: groupOf(SCHEMA_TUNABLES.FADE_REASON) },
   { reason: PRUNE_ARCHIVE_REASON, many: "let go at the floor", one: "let go at the floor — too weak for too long", group: groupOf(PRUNE_ARCHIVE_REASON) },
   { reason: MERGE_ARCHIVE_REASON, many: "merged duplicates", one: "merged into a near-duplicate", group: groupOf(MERGE_ARCHIVE_REASON) },
+  { reason: CARD_FACT_REASON, many: "card facts replaced", one: "a fact on a person's card — replaced, or the memory it came from changed", group: groupOf(CARD_FACT_REASON) },
+  { reason: CARD_UNDONE_REASON, many: "card facts taken back", one: "a fact on a person's card — its night was taken back, the memories it came from stand", group: groupOf(CARD_UNDONE_REASON) },
   { reason: DREAM_MERGE_REASON, many: "merged in a dream", one: "merged in a dream into a near-copy", group: groupOf(DREAM_MERGE_REASON) },
   // What an undone dream had made (a merged memory or a gist): the originals
   // it was made from stand again, so nothing is forgotten — "replaced", not

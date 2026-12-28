@@ -73,7 +73,7 @@ import { chaptersOf } from "../../core/handoff/last-here.js";
 import { UNRESOLVED_META_KEY } from "../../core/mint.js";
 import { softenedFeeling, strength } from "../../core/physics/index.js";
 import type { MemoryPhysics } from "../../core/physics/index.js";
-import { askedNames, earlierMark, feelingTokens, isFeelingFrameWord, labelHead, readFeelingAsk, semanticTuning, stampCores } from "../../core/recall/index.js";
+import { askedNames, earlierMark, EARLIER_ERASED, feelingTokens, isFeelingFrameWord, labelHead, readFeelingAsk, semanticTuning, stampCores } from "../../core/recall/index.js";
 import type { FeelingWhose, SemanticSource } from "../../core/recall/index.js";
 import { chapterAddress, chapterAt, chapterTimesOf, findIdentityCore, identityCoreName } from "../../core/self/index.js";
 import type { ChapterTimes } from "../../core/self/index.js";
@@ -398,7 +398,9 @@ export function meaningRecall(ctx: MeaningContext, question: string, opts: { pag
     owner: asker === "owner" ? "mine" : ownerName === null ? "the owner's" : `${ownerName}'s`,
   };
   const page = Number.isInteger(opts.page) && (opts.page as number) >= 1 ? (opts.page as number) : 1;
-  const denied = new Set([...safe(() => store.deniedIds(), [] as string[]), ...(ctx.closed ?? [])]);
+  // A person card's facts are on their card, never in an answer (PEOPLE-2); their originals are here.
+  const cardFacts = safe(() => store.cardFactIds(), new Set<string>());
+  const denied = new Set([...safe(() => store.deniedIds(), [] as string[]), ...(ctx.closed ?? []), ...cardFacts]);
   const rows = new Map<string, MemoryRow | null>();
   /** A memory row the asker may see, or null: live, not superseded, not removed. */
   const usable = (id: string): MemoryRow | null => {
@@ -615,7 +617,7 @@ export function meaningRecall(ctx: MeaningContext, question: string, opts: { pag
       }
       if (vector !== null && vector.length > 0) {
         const floor = safe(() => semanticTuning(c.recall.tunables, store.rankingIdentity(), "inline").floor, 0.45);
-        for (const h of safe(() => store.nearestTo(vector, MEANING_SEMANTIC_MAX), [])) {
+        for (const h of safe(() => store.nearestTo(vector, MEANING_SEMANTIC_MAX, { without: cardFacts }), [])) {
           if (h.score >= floor) hold(h.id, Math.min(1, h.score));
         }
       }
@@ -886,7 +888,7 @@ export function meaningRecall(ctx: MeaningContext, question: string, opts: { pag
     page,
     pages,
     arc: shownArc,
-    faded: faded.slice(0, MEANING_FADED_SHOWN),
+    faded: faded.slice(0, MEANING_FADED_SHOWN).map((m) => sayEarlier(c.store, usable, m)),
     readings: readingsAll.slice(-MEANING_READINGS_SHOWN),
     open: openAll.slice(0, MEANING_OPEN_SHOWN),
     patterns,
@@ -955,12 +957,7 @@ function showEntry(
   }
   // AN EARLIER VERSION SAYS SO (2026-10-11, Group 2b): its head, by the rule
   // every other surface reads (`recall/standing.ts#labelHead`).
-  shown = shown.map((m) => {
-    const after = safe(() => labelHead(store, m.id), null);
-    if (after === null) return m;
-    if (after.faded) return { ...m, standing: earlierMark(after.id, false, true) };
-    return { ...m, standing: earlierMark(after.held === true || opts.usable(after.id) === null ? "a later version" : after.id, after.folded) };
-  });
+  shown = shown.map((m) => sayEarlier(store, opts.usable, m));
   const ids = [...new Set([...span.map((r) => r.id), ...e.moments.map((h) => h.row.id)])];
   const fs = [...safe(() => store.feelingsOn(ids), new Map<string, (FeelingRow & { birth_day: number })[]>()).values()].flat();
   const ep = e.episode;
@@ -984,6 +981,15 @@ function showEntry(
 }
 
 /** Faded: one rule for both question modes (`deliberate.ts#hasFaded`: below physics' `REACH`, 2026-10-10). */
+/** An earlier version says so, in the arc and among the faded (`recall/standing.ts#labelHead`); one that stands is left as it is. */
+function sayEarlier(store: Counterpart["store"], usable: (id: string) => MemoryRow | null, m: MeaningMoment): MeaningMoment {
+  const after = safe(() => labelHead(store, m.id), null);
+  if (after === null) return m;
+  if (after.erased === true) return { ...m, standing: EARLIER_ERASED };
+  if (after.faded) return { ...m, standing: earlierMark(after.id, false, true) };
+  return { ...m, standing: earlierMark(after.held === true || usable(after.id) === null ? "a later version" : after.id, after.folded) };
+}
+
 function isFaded(p: MemoryPhysics, day: number): boolean {
   return hasFaded(p, day);
 }
@@ -1311,7 +1317,7 @@ export function renderMeaning(r: MeaningResult): string {
   if (r.faded.length > 0) {
     out.push("");
     out.push(`FADED (${String(r.counts.faded)}; still readable by id)`);
-    for (const m of r.faded) out.push(`  ${short(m.date)}  ${m.id}  ${m.title}`);
+    for (const m of r.faded) out.push(`  ${short(m.date)}  ${m.id}  ${m.standing === undefined ? "" : `${m.standing}: `}${m.title}`);
   }
   if (r.readings.length > 0) {
     out.push("");
@@ -1710,7 +1716,7 @@ function holdByWords(
 ): { textMatch: (text: string) => number; lineMatch: RegExp[]; held: number } {
   const words = topic.words;
   const plain = words.filter((w) => !topic.names.has(w));
-  const hits = safe(() => store.search(words.join(" "), MEANING_WORDS_MAX), []).filter((h) => {
+  const hits = safe(() => store.search(words.join(" "), MEANING_WORDS_MAX, undefined, { without: safe(() => store.cardFactIds(), new Set<string>()) }), []).filter((h) => {
     if (topic.names.size === 0) return true;
     const row = usable(h.id);
     if (row === null) return false;

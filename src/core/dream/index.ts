@@ -36,6 +36,9 @@
  * Arithmetic and bookkeeping only: nothing here calls a model — the dreamer IS
  * the model, outside this process.
  */
+import { applyCards, askCards, cardsDue, undoCardsNight } from "./cards.js";
+import type { CardsAnswer, CardsApplied, CardsUndone } from "./cards.js";
+import { isCardFact } from "../person-card.js";
 import { SELF_TUNABLES } from "../self/tunables.js";
 import { isReaderHostRow, readerWrittenLine } from "../reader-note.js";
 import { NO_RECORD_RULE, daySummaryFor, pageWriterNight } from "../self/writer.js";
@@ -48,7 +51,7 @@ import { AliasMap, FIT_TUNABLES, clipWire, fidelityOf, fit, leanNumber, lineOf, 
 import type { Fidelity, FitCandidate, Placed } from "../fit/index.js";
 import { belowReach, curveSal, emotionalIntensity, strength } from "../physics/index.js";
 import type { MemoryPhysics } from "../physics/index.js";
-import { SEE_ALSO_NAMES_READ, earlierMarkOf, headOf, isHandoff, isSelfPage, namedIds, recallableRow } from "../recall/index.js";
+import { SEE_ALSO_NAMES_READ, earlierMarkOf, changedByErased, headOf, notCurrent, isHandoff, isSelfPage, namedIds, recallableRow } from "../recall/index.js";
 import { namesOwner, ownerNames } from "../sleep/index.js";
 import {
   CARRIED_BY_MAX_CHARS,
@@ -75,7 +78,7 @@ import {
 import type { AboutMark, AboutSetter, DreamChangeRow, DreamRow, DreamShownRow, FeelingInput, MemoryRow, MemoryStatus, ProseDoc, SaidBy, Store } from "../store/index.js";
 import { TUNABLES as PHYSICS } from "../physics/index.js";
 import { addDays, isDay } from "../time.js";
-import { livedOn } from "../types.js";
+import { dateLeftOnOf, DATE_LEFT_ON_META_KEY, DONE_CARRIED_META_KEY, doneCarried, livedOn } from "../types.js";
 import type { Kind } from "../types.js";
 import { NOTHING_CLOSED, namesClosed, nightFolder } from "./slices.js";
 import { DREAM_MARK, carriesDreamMark } from "./mark.js";
@@ -117,6 +120,8 @@ export type { CoreAsk, CoreDecided } from "./core-ask.js";
 // Wave 2 lane B (2026-10-21): the night's tagging ask, a child of its own.
 export { applyTagsAnswer, askTags, renderTagsBundle, tagNights, tagsBundle, tagsPrompt, undoNightTags, undoTagNight, NIGHT_CARD_KINDS, OWN_TAG_VIAS, SUBJECT_KIND_BY_PREFIX, TAGS_ASK_PREFIX, TAGS_NIGHT_PREFIX } from "./tags.js";
 export type { TagNight, TagsAnswer, TagsApplied, TagsBundle } from "./tags.js";
+export { forgetCards, holdForErased, undoCardsNight, cardsNightLines, cardsUndoneLine, CARDS_TUNABLES, CARD_FACT_REASON, CARD_UNDONE_REASON, CARDS_ASK_KEY, CARDS_NIGHT_PREFIX, cardsPrompt } from "./cards.js";
+export type { CardsAnswer, CardsApplied, CardsUndone } from "./cards.js";
 export { FEELING_WEEKS_TUNABLES, awakeFeelingCounts, feelingWeeks } from "./feeling-weeks.js";
 // The wake's "Last night:" line (2026-10-25, wake polish).
 export { NIGHT_LINE_CHANGES, NIGHT_LINE_HEAD, NIGHT_LINE_READ, NIGHT_LINE_STALE_DAYS, NIGHT_OF_HEAD, nightChangeWords, nightLine, nightOf } from "./night-line.js";
@@ -624,7 +629,7 @@ export function nightTokensWords(usage: NightUsage | undefined): string | null {
 /** One child of a headless run (2026-10-11): ids, codes and times only. */
 export interface NightChildRun {
   /** `tags` (2026-10-21, wave 2 lane B): the tagging child, after the reflection. `writer` (2026-10-23, `self.PAGE_SPLIT`): the page writer's own child, first. */
-  readonly child: "writer" | "dream" | "reflection" | "tags";
+  readonly child: "writer" | "dream" | "reflection" | "tags" | "cards";
   /** Its exit code; null when it was stopped, or never started. */
   readonly code: number | null;
   readonly ms: number;
@@ -753,7 +758,7 @@ function usageOf(raw: unknown): NightUsage | null {
     return { input: r["input"] as number, output: r["output"] as number, cacheRead: r["cacheRead"] as number, cacheCreate: r["cacheCreate"] as number, costUsd: r["costUsd"] as number };
   };
   const per: { [child in NightChildRun["child"]]?: NightTokens | null } = {};
-  for (const child of ["writer", "dream", "reflection", "tags"] as const) {
+  for (const child of ["writer", "dream", "reflection", "tags", "cards"] as const) {
     const t = tokens((raw as Record<string, unknown>)[child]);
     if (t !== undefined) per[child] = t;
   }
@@ -767,7 +772,7 @@ function childRunOf(raw: unknown): NightChildRun[] {
   // `tags` too (2026-10-22): the tagging child (10-21) was dropped here, so a
   // row read back from meta lost it though the run and the event kept it.
   // `writer` too (2026-10-23): the page writer's own child.
-  if (v.child !== "writer" && v.child !== "dream" && v.child !== "reflection" && v.child !== "tags") return [];
+  if (v.child !== "writer" && v.child !== "dream" && v.child !== "reflection" && v.child !== "tags" && v.child !== "cards") return [];
   return [
     {
       child: v.child,
@@ -2235,7 +2240,7 @@ export class Dreams {
         // merge's originals stay live, settled under the merged memory, and
         // would otherwise be merged into a copy of a copy. Merge the one that
         // holds now.
-        const heads = rs.map((r) => headOf(this.store, r.id));
+        const heads = rs.map((r) => headOf(this.store, r.id) ?? (changedByErased(this.store, r.id) ? "erased" : null));
         if (heads.some((h) => h !== null)) {
           return { action, ok: false, reason: "earlier-is-not-merged", detail: `${rs.flatMap((r, i) => (heads[i] === null ? [] : [`${r.id} (now ${String(heads[i])})`])).join(", ")} is an earlier version; merge the one that holds now.` };
         }
@@ -2275,6 +2280,9 @@ export class Dreams {
         const saidBy = saidByOf(best.r.said_by);
         const status = statusOf(best.r.status);
         const occurredOn = occurredOnOf(best.r.occurred_on);
+        // No date of its own: where a later update left it, the best source's first (2026-12-26).
+        const leftOn = occurredOn !== null ? null : ([best.r, ...rs].map(dateLeftOnOf).find((id) => id !== null) ?? null);
+        const left = leftOn === null ? {} : { [DATE_LEFT_ON_META_KEY]: leftOn, ...(doneCarried(best.r) ? { [DONE_CARRIED_META_KEY]: true } : {}) };
         const names = this.namesToKeep(rs, words.text, change.title, day);
         // FILED BY ITS ORIGINALS' FOLDERS (FS1, 2026-11-04), not the launching session's (`nightFolder`).
         const folder = nightFolder(this.store, rs, { about: about?.about ?? null, kind: best.r.kind as Kind });
@@ -2293,7 +2301,7 @@ export class Dreams {
             consolidated: best.p.legacy === true && best.p.consolidated,
           },
           ...(best.r.source !== null ? { source: best.r.source as never } : {}),
-          meta: { dream: dream.id, mergedFrom: ids, ...era },
+          meta: { dream: dream.id, mergedFrom: ids, ...era, ...left },
           origin: { ...(dream.session === null ? {} : { session: dream.session }), ...(folder === null ? {} : { scope: folder }), ref: `dream:${dream.id}` },
           ...(dream.model === null ? {} : { model: dream.model }),
           ...(about === null ? {} : { about: about.about, ...(about.aboutBy === null ? {} : { aboutBy: about.aboutBy }) }),
@@ -2801,12 +2809,14 @@ export class Dreams {
    * settled it since. The journal stays, marked undone. Idempotent: a change
    * already undone is skipped.
    */
-  undo(id: string): { ok: boolean; reason: string; reversed: number; kept: number } {
+  undo(id: string): { ok: boolean; reason: string; reversed: number; kept: number; cards?: CardsUndone } {
     if (this.ctx.observer) return { ok: false, reason: "observer", reversed: 0, kept: 0 };
     const dream = this.store.dream(id);
     if (dream === undefined) return { ok: false, reason: "unknown-dream", reversed: 0, kept: 0 };
     let reversed = 0;
     let kept = 0;
+    // THE SAME NIGHT'S PERSON CARDS go back with it (`cards.ts`), when it wrote any: first, so a failure there leaves the dream as it was.
+    const cards = undoCardsNight(this.store, { dream: id });
     for (const c of [...this.store.dreamChanges(id)].reverse()) {
       if (c.undone === 1) continue;
       const detail = parseDetail(c.detail);
@@ -2820,7 +2830,7 @@ export class Dreams {
           // counted; the rest of the dream is still reversed.
           const merged = c.ref === null ? undefined : this.store.row(c.ref);
           // Since 2026-10-11 (review of #427) "moved on" includes a later memory settled over it: it stays live then.
-          if (merged === undefined || merged.archived === 1 || merged.superseded_by !== null || headOf(this.store, merged.id) !== null) {
+          if (merged === undefined || merged.archived === 1 || merged.superseded_by !== null || notCurrent(this.store, merged.id)) {
             kept += 1;
             continue;
           }
@@ -2866,7 +2876,7 @@ export class Dreams {
           // counted, so its parts are not stood back up beside its successor.
           if (detail["fold"] === true && c.ref !== null) {
             const made = this.store.row(c.ref);
-            if (made === undefined || made.archived === 1 || made.superseded_by !== null || headOf(this.store, made.id) !== null) {
+            if (made === undefined || made.archived === 1 || made.superseded_by !== null || notCurrent(this.store, made.id)) {
               kept += 1;
               continue;
             }
@@ -2943,8 +2953,8 @@ export class Dreams {
     this.store.retractDreamReturns(id);
     this.store.retractDreamNominations(id);
     this.store.updateDream(id, { state: "undone" });
-    this.record(DREAM_UNDONE_EVENT, id, { reversed, kept });
-    return { ok: true, reason: kept > 0 ? "undone-except-moved-on" : "undone", reversed, kept };
+    this.record(DREAM_UNDONE_EVENT, id, { reversed, kept, ...(cards === null ? {} : { cards: cards.people }) });
+    return { ok: true, reason: kept > 0 ? "undone-except-moved-on" : "undone", reversed, kept, ...(cards === null ? {} : { cards }) };
   }
 
   /**
@@ -2985,6 +2995,21 @@ export class Dreams {
     return out;
   }
 
+  // ── person cards (`cards.ts`; off unless the store's `dream.cards` is on) ──
+
+  /** Takes off every card what no longer stands, then says whether there is anyone to ask about. Off: false, and nothing is read or written. */
+  cardsDue(): boolean {
+    return this.ctx.observer ? false : cardsDue(this.ctx);
+  }
+
+  askCards(run: string): ReturnType<typeof askCards> {
+    return askCards(this.ctx, run);
+  }
+
+  applyCards(answer: CardsAnswer, opts: { readonly run: string; readonly session: string }): CardsApplied {
+    return applyCards(this.ctx, answer, opts);
+  }
+
   // ── internals ─────────────────────────────────────────────────────────────
 
   /**
@@ -3002,6 +3027,9 @@ export class Dreams {
     // A STARTER MEMORY (S1, `core/told.ts`) is told, not lived: never in a
     // dream's bundle, and so never a change's source or target.
     if (isTold(row)) return false;
+    // A PERSON CARD'S FACT (`person-card.ts`) stands on its own: never merged,
+    // folded or summarised. The cards step looks after it.
+    if (isCardFact(row)) return false;
     if (this.ctx.closed?.().has(row.id) === true) return false;
     return true;
   }
@@ -4258,7 +4286,7 @@ function foldExemption(store: Store, r: MemoryRow): string | null {
   if ((r.kind === "self" || r.kind === "person") && typeof r.feeling_peak === "number" && r.feeling_peak >= DREAM_TUNABLES.FOLD_FELT_FLOOR) return "felt";
   if (r.event_date !== null) return "dated";
   if (r.source === "dreamed") return "dreamed";
-  if (headOf(store, r.id) !== null) return "earlier";
+  if (notCurrent(store, r.id)) return "earlier";
   return null;
 }
 
