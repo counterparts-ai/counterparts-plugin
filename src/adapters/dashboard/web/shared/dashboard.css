@@ -678,6 +678,10 @@ a.subj-chip:hover,a.subj-chip:focus-visible{border-color:var(--cyan);color:var(-
 .people-text{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .people-meta{flex:none;color:var(--faint);font-size:12px}
 .people-off{color:var(--faint);font-size:12.5px;margin:0 0 10px}
+
+/* The two groups, people then AIs, each under its own heading. */
+.people-group{margin:28px 0 10px;font-size:15px;font-weight:600;color:var(--dim)}
+.people-count{font-weight:400;opacity:.6;margin-left:4px}
 /* /pages/self/self.css */
 .story{border:1px solid var(--border);border-radius:var(--radius);background:var(--card);
   padding:14px 16px;margin-bottom:10px}

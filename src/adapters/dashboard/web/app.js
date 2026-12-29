@@ -3600,7 +3600,9 @@ function cardHtml(p) {
   return '<div class="card pad person" id="person-' + esc(p.id) + '">' + '<h2 class="people-name">' + esc(p.name) + " " + chips2 + page + "</h2>" + (p.top ? '<p class="people-top">' + esc(p.top) + "</p>" : "") + part3("What I know", facts) + part3("Told lately", notes) + part3("Comes to mind first", best) + "</div>";
 }
 function listHtml(d) {
-  return d.people.map(cardHtml).join("");
+  const group = (title, rows) => rows.length === 0 ? "" : '<h2 class="people-group">' + esc(title) + ' <span class="people-count">' + rows.length + "</span></h2>" + rows.map(cardHtml).join("");
+  const others = d.people.filter((p) => !p.owner);
+  return d.people.filter((p) => p.owner).map(cardHtml).join("") + group("People", others.filter((p) => p.kind !== "ai")) + group("AIs", others.filter((p) => p.kind === "ai"));
 }
 function land() {
   for (const lit of document.querySelectorAll(".person.on"))
