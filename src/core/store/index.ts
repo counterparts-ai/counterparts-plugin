@@ -5313,8 +5313,8 @@ export class Store {
     return markReads.memoriesNaming(this, subjectId, opts);
   }
 
-  /** The same with a hash of each one's words, archived ones too (`person-hold.ts`). */
-  memoriesNamingAs(subjectId: string): { id: string; hash: string; archived: number; superseded_by: string | null }[] {
+  /** The same with a hash of each one's words, archived ones too. */
+  memoriesNamingAs(subjectId: string): { id: string; hash: string; archived: number; superseded_by: string | null; at: number }[] {
     return markReads.memoriesNamingAs(this, subjectId);
   }
 
