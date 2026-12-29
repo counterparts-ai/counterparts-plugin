@@ -3489,7 +3489,8 @@ function pageHtml(d) {
     return back + '<h2 class="sp-title">' + esc(d.id === "me" ? "Me" : d.id) + "</h2>" + emptyBox(d.absent);
   const aka = d.aliases.length ? '<p class="subj-aka">also called ' + d.aliases.map(esc).join(", ") + "</p>" : "";
   const kind = '<span class="subj-kind' + (d.kind ? "" : " unsorted") + '">' + esc(d.self ? "me — and us" : d.kindWords) + "</span>" + (d.owner ? '<span class="subj-kind">the person I work with</span>' : "");
-  const head = back + '<h2 class="sp-title subj-name">' + esc(d.name) + " " + kind + "</h2>" + aka + (d.text && !d.self && d.text.toLowerCase() !== d.name.toLowerCase() ? '<p class="subj-card" data-open="' + esc(d.id) + '">' + esc(d.text) + "</p>" : "");
+  const card = d.personCard ? '<p class="subj-back"><a href="#people/' + encodeURIComponent(d.personCard) + '">' + esc(d.owner ? "Your" : d.name + "'s") + " card is on the people tab →</a></p>" : "";
+  const head = back + '<h2 class="sp-title subj-name">' + esc(d.name) + " " + kind + "</h2>" + aka + card + (d.text && !d.self && d.text.toLowerCase() !== d.name.toLowerCase() ? '<p class="subj-card" data-open="' + esc(d.id) + '">' + esc(d.text) + "</p>" : "");
   const about = d.self ? "What I believe about myself, and about us" : "What I believe about " + d.name;
   const beliefs = "<h2>" + esc(about) + " " + q("subj-beliefs", "Each belief is a memory of its own, born weak and earned by life: the memories that hold it up are counted once each, " + "and more from new days than from one. Strength is how strongly it is held today. Tap a memory to open it.") + "</h2>" + (d.beliefs.length ? '<div class="subj-beliefs">' + d.beliefs.map(beliefHtml).join("") + "</div>" + (d.beliefsMore > 0 ? '<p class="cloud-note">' + plural2(d.beliefsMore, "weaker belief", "weaker beliefs") + " not shown.</p>" : "") : emptyBox((d.beliefsAbsent || "(none yet)") + " — no beliefs " + (d.self ? "about me" : "about " + d.name) + " yet.", "Beliefs are born at night from what keeps coming up, and grow as more memories back them."));
   const near = d.near.length ? '<h2>Often comes up with</h2><div class="card pad"><p class="subj-near">' + nearHtml(d.near) + "</p></div>" : "";
@@ -3559,6 +3560,111 @@ var subjects_default = {
   }
 };
 
+// src/adapters/dashboard/web/pages/people/index.js
+var markup16 = `
+    <h2 class="sp-title" id="people-lede"></h2>
+    <div id="people-note"></div>
+    <div id="people-list"></div>
+  `;
+var wanted = null;
+var landed = false;
+var plural3 = (n, one, many) => n + " " + (n === 1 ? one : many);
+var SAID2 = { owner: "you said", self: "I said", inferred: "I worked out" };
+var SWITCH_ON = "counterparts dream --cards on";
+function lede2(d) {
+  const n = d.people.length;
+  if (n === 0)
+    return "People";
+  const mine = d.people.some((p) => p.owner);
+  return plural3(n, "card", "cards") + ": " + (mine ? n === 1 ? "you." : "you, and the people and AIs you've told me about." : "the people and AIs you've told me about.");
+}
+function noteHtml(d) {
+  const run2 = "<code>" + esc(SWITCH_ON) + "</code>";
+  if (d.people.length === 0) {
+    return '<div class="empty">' + (d.writing === "on" ? "Nobody has a card yet. The first ones are written overnight." : "Cards about people are switched off. To start them, run " + run2 + "; the first ones are written overnight.") + "</div>";
+  }
+  return d.writing === "on" ? "" : '<p class="people-off">Cards about people are switched off: these stay, and no new ones are written. To start them again, run ' + run2 + ".</p>";
+}
+function line2(id, text2, meta2) {
+  return '<div class="ref" role="button" tabindex="0" ' + openMemoryAttrs(esc(id)) + ">" + '<span class="people-text">' + esc(text2) + "</span>" + (meta2 ? '<span class="people-meta">' + esc(meta2) + "</span>" : "") + "</div>";
+}
+function part3(title, rows) {
+  return rows.length === 0 ? "" : '<h3 class="people-h">' + esc(title) + '</h3><div class="subj-refs">' + rows.join("") + "</div>";
+}
+function cardHtml(p) {
+  const chips2 = (p.owner || p.kind === "ai" ? '<span class="subj-kind">' + (p.owner ? "you" : "an AI") + "</span>" : "") + (p.relation ? '<span class="subj-kind people-rel">' + esc(p.relation.replace(/-/g, " ")) + "</span>" : "");
+  const page = p.subject ? '<a class="people-page" href="#subjects/' + encodeURIComponent(p.subject) + '">' + (p.owner ? "what I believe about you, and the memories that mention you" : "everything else about " + esc(p.name)) + " →</a>" : "";
+  const facts = p.facts.map((f) => line2(f.id, f.text, [SAID2[f.saidBy] || "", dateWords(f.date) || ""].filter(Boolean).join(" · ")));
+  const notes = p.notes.map((n) => line2(n.id, n.text, dateWords(n.date) || ""));
+  const best = p.best.map((b) => line2(b.id, b.title, ""));
+  return '<div class="card pad person" id="person-' + esc(p.id) + '">' + '<h2 class="people-name">' + esc(p.name) + " " + chips2 + page + "</h2>" + (p.top ? '<p class="people-top">' + esc(p.top) + "</p>" : "") + part3("What I know", facts) + part3("Told lately", notes) + part3("Comes to mind first", best) + "</div>";
+}
+function listHtml(d) {
+  return d.people.map(cardHtml).join("");
+}
+function land() {
+  for (const lit of document.querySelectorAll(".person.on"))
+    lit.classList.remove("on");
+  if (wanted === null)
+    return false;
+  const el = $("person-" + wanted);
+  if (!el)
+    return false;
+  el.classList.add("on");
+  if (landed)
+    return false;
+  landed = true;
+  el.scrollIntoView({ block: "start" });
+  return true;
+}
+function want(id) {
+  if (id !== wanted)
+    landed = false;
+  wanted = id;
+}
+function anchorOf2() {
+  const m = /^#people\/([^?]+)/.exec(location.hash || "");
+  return m ? decodeURIComponent(m[1]) : null;
+}
+async function draw4(force) {
+  let d;
+  try {
+    d = await api("/api/people");
+  } catch (e) {
+    if (force)
+      fail("The people page", e);
+    return;
+  }
+  const x = scrollX, y = scrollY;
+  $("people-lede").textContent = lede2(d);
+  $("people-note").innerHTML = noteHtml(d);
+  $("people-list").innerHTML = listHtml(d);
+  if (!land() && !force && (scrollX !== x || scrollY !== y))
+    scrollTo(x, y);
+}
+var people_default = {
+  name: "people",
+  mount(section) {
+    section.innerHTML = markup16;
+    addEventListener("counterparts:changed", () => {
+      draw4(false);
+    });
+  },
+  render: () => {
+    want(anchorOf2());
+    return draw4(true);
+  },
+  refresh: () => draw4(false),
+  show: () => {
+    want(anchorOf2());
+    land();
+  },
+  route({ anchor }) {
+    want(anchor ? decodeURIComponent(anchor) : null);
+    land();
+  }
+};
+
 // src/adapters/dashboard/web/pages/self/markdown.js
 function inline(s) {
   return esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/__([^_]+)__/g, "<b>$1</b>").replace(/(^|[\s(])\*([^*\s][^*]*)\*(?=[\s).,;:!?]|$)/g, "$1<i>$2</i>").replace(/(^|[\s(])_([^_\s][^_]*)_(?=[\s).,;:!?]|$)/g, "$1<i>$2</i>");
@@ -3583,23 +3689,23 @@ function renderMarkdown(text2) {
     }
   };
   for (const raw of lines) {
-    const line2 = raw.trimEnd();
-    if (line2.trim().startsWith("<!--"))
+    const line3 = raw.trimEnd();
+    if (line3.trim().startsWith("<!--"))
       continue;
     let m;
-    if (line2.trim() === "") {
+    if (line3.trim() === "") {
       flushPara();
       flushList();
       continue;
     }
-    if (m = /^\s*(#{1,6})\s+(.*)$/.exec(line2)) {
+    if (m = /^\s*(#{1,6})\s+(.*)$/.exec(line3)) {
       flushPara();
       flushList();
       const level = Math.min(6, m[1].length + 2);
       out.push("<h" + level + ' class="md-h">' + inline(m[2]) + "</h" + level + ">");
       continue;
     }
-    if (m = /^\s*[-*+]\s+(.*)$/.exec(line2)) {
+    if (m = /^\s*[-*+]\s+(.*)$/.exec(line3)) {
       flushPara();
       if (!list || list.tag !== "ul") {
         flushList();
@@ -3608,7 +3714,7 @@ function renderMarkdown(text2) {
       list.items.push(m[1]);
       continue;
     }
-    if (m = /^\s*\d+[.)]\s+(.*)$/.exec(line2)) {
+    if (m = /^\s*\d+[.)]\s+(.*)$/.exec(line3)) {
       flushPara();
       if (!list || list.tag !== "ol") {
         flushList();
@@ -3617,18 +3723,18 @@ function renderMarkdown(text2) {
       list.items.push(m[1]);
       continue;
     }
-    if (m = /^\s*>\s?(.*)$/.exec(line2)) {
+    if (m = /^\s*>\s?(.*)$/.exec(line3)) {
       flushPara();
       flushList();
       out.push("<blockquote>" + inline(m[1]) + "</blockquote>");
       continue;
     }
     if (list && /^\s{2,}\S/.test(raw)) {
-      list.items[list.items.length - 1] += " " + line2.trim();
+      list.items[list.items.length - 1] += " " + line3.trim();
       continue;
     }
     flushList();
-    para.push(line2.trim());
+    para.push(line3.trim());
   }
   flushPara();
   flushList();
@@ -3636,7 +3742,7 @@ function renderMarkdown(text2) {
 }
 
 // src/adapters/dashboard/web/pages/self/sections/dreams.js
-var markup16 = `
+var markup17 = `
     <h2 id="self-dreams-h">Dreams <span id="self-dreams-q"></span></h2>
     <div id="self-dreams"></div>`;
 var last = null;
@@ -3692,7 +3798,7 @@ var ui = {
 var chapterKey = (c) => c.id + ":" + c.chapter;
 
 // src/adapters/dashboard/web/pages/self/sections/journal.js
-var markup17 = `
+var markup18 = `
     <h2 id="self-journal-h">Journal <span id="self-journal-q"></span></h2>
     <div id="self-journal"></div>`;
 var last2 = null;
@@ -3751,23 +3857,23 @@ function paint11(d) {
 }
 
 // src/adapters/dashboard/web/pages/self/sections/layers.js
-var markup18 = `
+var markup19 = `
       <section class="sp-card sp-layers" id="self-layers" hidden></section>`;
 var HEADING = /^(#{1,6})[ \t]+(\S.*?)[ \t]*#*[ \t]*$/;
 var OPENING = "(opening)";
 function sectionsOf(body) {
   const out = [];
   let cur = { heading: OPENING, lines: [] };
-  for (const line2 of String(body || "").replace(/\r\n/g, `
+  for (const line3 of String(body || "").replace(/\r\n/g, `
 `).split(`
 `)) {
-    const m = HEADING.exec(line2.trimEnd());
+    const m = HEADING.exec(line3.trimEnd());
     if (m) {
       out.push(cur);
       cur = { heading: m[2].trim(), lines: [] };
       continue;
     }
-    cur.lines.push(line2);
+    cur.lines.push(line3);
   }
   out.push(cur);
   return out.map((s) => ({ heading: s.heading, body: s.lines.join(`
@@ -3909,8 +4015,8 @@ function diffTokens(a, b) {
     out.push({ op: "+", v: b[j++] });
   return out;
 }
-function words(line2) {
-  return line2.split(/(\s+)/).filter((t) => t.length > 0);
+function words(line3) {
+  return line3.split(/(\s+)/).filter((t) => t.length > 0);
 }
 function diffText(before, after) {
   const a = (before || "").replace(/\r\n/g, `
@@ -4178,12 +4284,12 @@ function storyCard(s) {
 }
 
 // src/adapters/dashboard/web/pages/self/sections/settling.js
-var markup19 = `
+var markup20 = `
         <h2 id="self-settling-h">Settling into the core <span id="self-settling-q"></span></h2>
         <div class="card pad" id="self-settling"></div>`;
 var stories = [];
 var last3 = null;
-var plural3 = (n, one, many) => n + " " + (n === 1 ? one : many);
+var plural4 = (n, one, many) => n + " " + (n === 1 ? one : many);
 function paint13(d) {
   if (d)
     last3 = d;
@@ -4195,16 +4301,16 @@ function paint13(d) {
     ui.count = null;
   const parts = [];
   const counts = [
-    ["core", s.core.length, plural3(s.core.length, "in the core", "in the core")],
-    ...(s.reconsidering || []).length > 0 ? [["reconsidering", s.reconsidering.length, plural3(s.reconsidering.length, "being reconsidered", "being reconsidered")]] : [],
-    ["guarded", s.guarded.length, plural3(s.guarded.length, "protected", "protected")],
-    ["contested", s.contested.length, plural3(s.contested.length, "being argued with", "being argued with")]
+    ["core", s.core.length, plural4(s.core.length, "in the core", "in the core")],
+    ...(s.reconsidering || []).length > 0 ? [["reconsidering", s.reconsidering.length, plural4(s.reconsidering.length, "being reconsidered", "being reconsidered")]] : [],
+    ["guarded", s.guarded.length, plural4(s.guarded.length, "protected", "protected")],
+    ["contested", s.contested.length, plural4(s.contested.length, "being argued with", "being argued with")]
   ];
   parts.push('<div class="st-counts">' + counts.map(([key, n, label]) => '<button type="button" class="st-count k-' + key + (ui.count === key ? " on" : "") + '" data-count="' + key + '"' + (n === 0 ? " disabled" : "") + ' aria-expanded="' + (ui.count === key) + '">' + esc(label) + "</button>").join('<span class="st-sep" aria-hidden="true">·</span>') + "</div>");
   if (ui.count)
     parts.push('<div class="st-list">' + list(s, ui.count) + "</div>");
   if (s.unreadable.length > 0) {
-    parts.push('<div class="st-warn"><b>' + plural3(s.unreadable.length, "core memory", "core memories") + " could not be read just now:</b> " + s.unreadable.map((u) => esc(u.label)).join(" · ") + "</div>");
+    parts.push('<div class="st-warn"><b>' + plural4(s.unreadable.length, "core memory", "core memories") + " could not be read just now:</b> " + s.unreadable.map((u) => esc(u.label)).join(" · ") + "</div>");
   }
   parts.push(mapHead(s));
   parts.push(history2(s.history));
@@ -4263,7 +4369,7 @@ function ruleWords(s) {
   const r = s.rule;
   const foot = ["Only a memory about me or about us joins the core, by one of two lanes: strongly felt (" + n2(r.needFeeling) + " or more) and come back at least once, " + r.needGap + " or more days after it was made; or keep coming back — it, or the memories that are its earlier and later states — on " + r.days + " different days" + (r.sessions ? ", in " + r.sessions + " sessions," : "") + " over " + r.span + (r.window ? ", within the last " + r.window : "") + ", once it has been used itself. That is checked " + (r.everyDays === 1 ? "every day of use" : "every " + r.everyDays + " days of use") + ", at most " + r.cap + " a night. " + (r.quietDays ? "A core memory that stops coming back for " + r.quietDays + " days is reconsidered, never dropped without a decision. " : "") + "On the map, “" + RING_WORDS.core + "” in the middle is the core; “" + RING_WORDS.near + "” holds the ones ready to join at the next check or one return away; the rest of the memories “" + RING_WORDS.about + "” sit outside, nearer the middle the closer they are. A dot is brighter the more firmly it is held; point at one to see its links."];
   if (s.onTheWay > 0)
-    foot.push(plural3(s.onTheWay, "memory about us has", "memories about us have") + " come back at least once.");
+    foot.push(plural4(s.onTheWay, "memory about us has", "memories about us have") + " come back at least once.");
   if (s.unused > 0)
     foot.push(s.unused + " more about us haven't come back yet.");
   if (s.sentBack > 0) {
@@ -4280,7 +4386,7 @@ function mapHead(s) {
 var resize3 = () => resize();
 
 // src/adapters/dashboard/web/pages/self/sections/traits.js
-var markup20 = `
+var markup21 = `
         <h2 id="self-traits-h">How I act <span id="self-traits-q"></span></h2>
         <div class="card pad" id="self-traits"></div>`;
 var EMPTY = "No memory carries a trait yet. They're recorded as memories are written.";
@@ -4342,7 +4448,7 @@ function list2(a) {
 }
 
 // src/adapters/dashboard/web/pages/self/sections/wake.js
-var markup21 = `
+var markup22 = `
       <div class="side-block">
         <h3 class="sb-h" id="self-wake-h">Next time I wake, I start with: <span id="self-wake-q"></span></h3>
         <div id="self-wake"></div>
@@ -4400,19 +4506,19 @@ function fullText(w) {
 }
 
 // src/adapters/dashboard/web/pages/self/index.js
-var markup22 = `
+var markup23 = `
     <h2 class="sp-title" id="mind-opening"></h2>
     <p class="self-beliefs-link"><a href="#subjects/me">What I believe about myself, and about us →</a></p>
     <div class="self-top">
-      <div class="self-main">${mainMarkup}${markup18}
+      <div class="self-main">${mainMarkup}${markup19}
       </div>
-      <aside class="self-side">${sideMarkup}${markup21}
+      <aside class="self-side">${sideMarkup}${markup22}
       </aside>
     </div>
     <div class="cols self-cols">
-      <div>${markup19}${markup20}
+      <div>${markup20}${markup21}
       </div>
-      <div>${markup17}${markup16}
+      <div>${markup18}${markup17}
       </div>
     </div>
   `;
@@ -4433,7 +4539,7 @@ function paintOpening(d) {
   $("mind-opening").innerHTML = esc(d.opening) + " " + q("opening", "In my own words; the next session opens with this. Under it: how it has changed, what is slowly settling into the core, what the next session will be handed, and the journal.");
   wireTips($("mind-opening"));
 }
-async function draw4(force) {
+async function draw5(force) {
   let d;
   try {
     d = await api("/api/mind");
@@ -4456,10 +4562,10 @@ async function draw4(force) {
 var self_default = {
   name: "self",
   mount(section) {
-    section.innerHTML = markup22;
+    section.innerHTML = markup23;
   },
-  render: () => draw4(true),
-  refresh: () => draw4(false),
+  render: () => draw5(true),
+  refresh: () => draw5(false),
   resize: () => resize3(),
   show: () => resize3(),
   route({ anchor }) {
@@ -4509,20 +4615,20 @@ function clip(ctx, text2, maxw) {
 }
 function wrapText(ctx, text2, x, y, maxw, lh, maxLines) {
   const words2 = String(text2).split(" ");
-  let line2 = "", lines = 0;
+  let line3 = "", lines = 0;
   for (const word of words2) {
-    const test = line2 ? line2 + " " + word : word;
-    if (ctx.measureText(test).width > maxw && line2) {
-      ctx.fillText(line2, x, y + lines * lh);
+    const test = line3 ? line3 + " " + word : word;
+    if (ctx.measureText(test).width > maxw && line3) {
+      ctx.fillText(line3, x, y + lines * lh);
       lines += 1;
-      line2 = word;
+      line3 = word;
       if (lines >= maxLines)
         return;
     } else
-      line2 = test;
+      line3 = test;
   }
-  if (line2 && lines < maxLines)
-    ctx.fillText(line2, x, y + lines * lh);
+  if (line3 && lines < maxLines)
+    ctx.fillText(line3, x, y + lines * lh);
 }
 
 // src/adapters/dashboard/web/shared/colors.js
@@ -4531,7 +4637,7 @@ var BANDCOL = { episodic: COL.dim, semantic: COL.cyan, identity: COL.purple };
 var ACCENT = { cyan: COL.cyan, purple: COL.purple, amber: COL.amber, teal: COL.teal };
 
 // src/adapters/dashboard/web/pages/flow/sections/diagram.js
-var markup23 = `
+var markup24 = `
     <div class="card" id="flowbox">
       <canvas id="flowcv" height="560"></canvas>
       <div id="flowlist" hidden></div>
@@ -4786,7 +4892,7 @@ function ignite(events) {
 window.particleCount = () => particles.length;
 
 // src/adapters/dashboard/web/pages/flow/sections/detail.js
-var markup24 = `
+var markup25 = `
         <h2>Selected mechanism</h2>
         <div class="card pad" id="flowdetail">
           <p style="color:var(--dim)">Loading…</p>
@@ -4886,7 +4992,7 @@ function prependToLiveFeeds(fresh) {
 }
 
 // src/adapters/dashboard/web/pages/flow/sections/feed.js
-var markup25 = `
+var markup26 = `
         <h2>What just happened <small>— the durable log, in plain english</small></h2>
         <div class="card feed" id="flow-feed"></div>`;
 function mount12() {
@@ -4897,7 +5003,7 @@ function paint16(d) {
 }
 
 // src/adapters/dashboard/web/pages/flow/sections/blind.js
-var markup26 = `
+var markup27 = `
     <h2>What I cannot see <small>— named, so an absence is a claim and not a gap</small></h2>
     <div class="card pad" id="h-blind"></div>`;
 function paint17(d) {
@@ -4905,7 +5011,7 @@ function paint17(d) {
 }
 
 // src/adapters/dashboard/web/pages/flow/sections/fired.js
-var markup27 = `
+var markup28 = `
         <h2>What fired <small>— every mechanism by name, silent first</small></h2>
         <div class="card tablewrap" id="h-fired"></div>
         <p class="foot" id="h-fired-foot"></p>`;
@@ -4931,7 +5037,7 @@ async function render4() {
 }
 
 // src/adapters/dashboard/web/pages/flow/sections/heatmap.js
-var markup28 = `
+var markup29 = `
     <h2>Day of use × event <small>— the last three weeks of the log</small></h2>
     <div class="card pad heat" id="h-heat"></div>`;
 function paint18(d) {
@@ -4949,7 +5055,7 @@ function paint18(d) {
 }
 
 // src/adapters/dashboard/web/pages/flow/sections/records.js
-var markup29 = `
+var markup30 = `
         <h2>Everything I can record durably <small>— what each record means, and how often I have made one</small></h2>
         <div class="card tablewrap" id="h-records"></div>
         <p class="foot">What has actually happened is listed first; everything below the last count has
@@ -4960,7 +5066,7 @@ function paint19(d) {
 }
 
 // src/adapters/dashboard/web/pages/flow/sections/symmetry.js
-var markup30 = `
+var markup31 = `
         <h2>Band symmetry <small>— the up-ratchet tripwire, read by reason</small></h2>
         <div class="card tablewrap" id="h-symmetry"></div>
         <p class="foot">A counter nobody feeds is a tripwire that cannot trip. <b style="color:var(--dim);font-weight:400">never-asked</b>
@@ -4971,26 +5077,26 @@ function paint20(d) {
 }
 
 // src/adapters/dashboard/web/pages/flow/index.js
-var markup31 = `
+var markup32 = `
     <p class="lede">
       The architecture, alive. <b>Only particles mean activity</b> — nothing here drifts for decoration, so a
       still diagram is a still machine. Click any part for what it does, its brain analogy, where that analogy
       deliberately breaks, and what it has actually been doing.
-    </p>${markup23}
+    </p>${markup24}
     <div class="cols">
-      <div>${markup25}
+      <div>${markup26}
       </div>
-      <div>${markup24}
+      <div>${markup25}
       </div>
     </div>
     <div id="underhood">
       <h2>Under the hood <small>— the raw readings behind the diagram, for whoever is building it</small></h2>
       <div class="cols">
-        <div>${markup30}${markup29}
+        <div>${markup31}${markup30}
         </div>
-        <div>${markup27}
+        <div>${markup28}
         </div>
-      </div>${markup28}${markup26}
+      </div>${markup29}${markup27}
     </div>
   `;
 async function renderUnderHood() {
@@ -5034,7 +5140,7 @@ window.flowState = (key) => {
 var flow_default = {
   name: "flow",
   mount(section) {
-    section.innerHTML = markup31;
+    section.innerHTML = markup32;
     mount11(selectNode);
     mount12();
   },
@@ -5056,7 +5162,7 @@ var flow_default = {
 };
 
 // src/adapters/dashboard/web/pages/health/sections/archive.js
-var markup32 = `
+var markup33 = `
     <h2>Where archived memories went <small>— counted since the store began; nothing leaves silently</small></h2>
     <div class="card pad ha" id="h-archive"></div>`;
 var COLOUR = {
@@ -5128,7 +5234,7 @@ function paint21(d) {
 }
 
 // src/adapters/dashboard/web/pages/health/sections/checks.js
-var markup33 = `
+var markup34 = `
     <h2>Is everything working? <small>— the same checks as <code>counterparts doctor</code></small></h2>
     <div class="card hc" id="h-checks">
       <div class="hc-sum"><span class="hc-dot hc-grey"></span><span>Checking…</span></div>
@@ -5198,17 +5304,17 @@ var PLAIN = {
   lookups: (d, detail) => {
     if (!d || typeof d.dreamNights !== "number")
       return null;
-    const part3 = (looked, offered, runs, one, many) => runs === 0 ? "no " + one + " measured yet" : looked + " of " + offered + " shown only in part were looked up, over " + runs + " " + (runs === 1 ? one : many);
+    const part4 = (looked, offered, runs, one, many) => runs === 0 ? "no " + one + " measured yet" : looked + " of " + offered + " shown only in part were looked up, over " + runs + " " + (runs === 1 ? one : many);
     const window2 = /^last (\d+) (?:lived days?|days? of use)/.exec(String(detail || ""));
     const none = d.dreamNights + d.reflections > 0 && d.dreamOffered + d.reflectionOffered > 0 && d.dreamLooked + d.reflectionLooked === 0;
-    return (window2 ? "last " + window2[1] + (window2[1] === "1" ? " day of use" : " days of use") + " — " : "") + "dreams: " + part3(d.dreamLooked, d.dreamOffered, d.dreamNights, "night", "nights") + "; reflections: " + part3(d.reflectionLooked, d.reflectionOffered, d.reflections, "reflection", "reflections") + (none ? ". None looked up yet: if that holds, the lines may be too thin or the lookup unclear" : "") + (d.floor ? " (at least: more rows than were read)" : "");
+    return (window2 ? "last " + window2[1] + (window2[1] === "1" ? " day of use" : " days of use") + " — " : "") + "dreams: " + part4(d.dreamLooked, d.dreamOffered, d.dreamNights, "night", "nights") + "; reflections: " + part4(d.reflectionLooked, d.reflectionOffered, d.reflections, "reflection", "reflections") + (none ? ". None looked up yet: if that holds, the lines may be too thin or the lookup unclear" : "") + (d.floor ? " (at least: more rows than were read)" : "");
   }
 };
 function lineOf(f) {
   return PLAIN[f.key] && PLAIN[f.key](f.data, f.detail) || plain(f.detail);
 }
-function row3(i, f, grade, name, line2) {
-  return '<button type="button" class="hc-row" aria-expanded="false" data-i="' + i + '">' + dot2(grade) + '<span class="hc-name">' + esc(name) + '</span><span class="hc-line">' + esc(line2) + "</span></button>" + '<div class="hc-more" id="hc-more-' + i + '" hidden></div>';
+function row3(i, f, grade, name, line3) {
+  return '<button type="button" class="hc-row" aria-expanded="false" data-i="' + i + '">' + dot2(grade) + '<span class="hc-name">' + esc(name) + '</span><span class="hc-line">' + esc(line3) + "</span></button>" + '<div class="hc-more" id="hc-more-' + i + '" hidden></div>';
 }
 function more(f) {
   return '<div class="hc-detail">' + esc(f.detail) + "</div>" + (f.fix ? '<div class="hc-fix"><b>What to do:</b> ' + esc(f.fix) + "</div>" : "") + '<div class="hc-key">doctor · ' + esc(f.key) + "</div>";
@@ -5228,9 +5334,9 @@ function paintFindings(report, when) {
       continue;
     }
     const name = NAMES2[f.key] || f.title;
-    const line2 = grade === "grey" ? "not checked — this dashboard was opened on a store, not through its settings file" : lineOf(f);
+    const line3 = grade === "grey" ? "not checked — this dashboard was opened on a store, not through its settings file" : lineOf(f);
     details.push(f);
-    rows.push({ grade, name, line: line2, f, order: HEADLINE.indexOf(f.key) });
+    rows.push({ grade, name, line: line3, f, order: HEADLINE.indexOf(f.key) });
   }
   const rank = { red: 0, amber: 1, grey: 2, off: 3, green: 4 };
   rows.sort((a, b) => rank[a.grade] - rank[b.grade] || (a.order < 0 ? 99 : a.order) - (b.order < 0 ? 99 : b.order));
@@ -5290,7 +5396,7 @@ async function runOnce() {
 }
 
 // src/adapters/dashboard/web/pages/health/sections/cycle.js
-var markup34 = `
+var markup35 = `
     <div class="card pad hcy" id="h-cycle"></div>`;
 function when(c) {
   if (c.today)
@@ -5308,14 +5414,14 @@ function paint22(d) {
     const title = p.phase + " — " + p.gloss + " (" + said2 + ")";
     return '<span class="hcy-dot hc-dot hc-' + tone + '" title="' + esc(title) + '" role="img" aria-label="' + esc(title) + '"></span>';
   }).join("");
-  let line2;
+  let line3;
   if (c.day === null)
-    line2 = "Sleep hasn't run yet — it runs after a session ends";
+    line3 = "Sleep hasn't run yet — it runs after a session ends";
   else if (c.ran + (c.waiting ?? 0) === c.total)
-    line2 = "Sleep last ran " + when(c) + ": all " + c.ran + " due steps" + (c.waiting ? " (" + c.waiting + " not due yet)" : "");
+    line3 = "Sleep last ran " + when(c) + ": all " + c.ran + " due steps" + (c.waiting ? " (" + c.waiting + " not due yet)" : "");
   else
-    line2 = "Sleep last ran " + when(c) + ": " + c.ran + " of " + (c.total - (c.waiting ?? 0)) + " due steps finished";
-  $("h-cycle").innerHTML = '<span class="hcy-line">' + esc(line2) + '</span><span class="hcy-dots">' + dots + "</span>";
+    line3 = "Sleep last ran " + when(c) + ": " + c.ran + " of " + (c.total - (c.waiting ?? 0)) + " due steps finished";
+  $("h-cycle").innerHTML = '<span class="hcy-line">' + esc(line3) + '</span><span class="hcy-dots">' + dots + "</span>";
 }
 
 // src/adapters/dashboard/web/shared/widgets/light.js
@@ -5328,7 +5434,7 @@ function light(status) {
 // src/adapters/dashboard/web/pages/health/sections/mechanisms.js
 var LEGEND = "The small colour mark is the stage a mechanism works in: " + FAMILIES.map((f) => f.label.toLowerCase()).join(", ") + ". " + "A green light fired in the last 7 days of use. A ring is waiting: its next run is ahead, or it has nothing to act on yet. " + 'Amber is built but quiet. Grey is not built yet. "Partly built" means some of it works and some is still to come. ' + "The line scrolls sideways.";
 var KINDS_LINE = "Kinds of memory fade at different speeds. Plain facts fade fastest, things and places fairly fast, " + "people and what I know about myself slowly, and skills slowest of all. Facts and places are the easiest " + "to correct; what I know about myself is the hardest to argue me out of.";
-var markup35 = `
+var markup36 = `
     <h2 id="h-mechanisms-h">How the memory works</h2>
     <p class="mech-kinds">${KINDS_LINE}</p>
     <section class="mech-card" id="mech-panel" aria-labelledby="mech-title">
@@ -5517,7 +5623,7 @@ async function refresh4() {
 }
 
 // src/adapters/dashboard/web/pages/health/sections/verify.js
-var markup36 = `
+var markup37 = `
     <div class="card pad hv" id="h-verify">
       <div class="hv-head">
         <div><div class="hv-title">The search index</div>
@@ -5562,7 +5668,7 @@ function mount14() {
 }
 
 // src/adapters/dashboard/web/pages/health/sections/wake.js
-var markup37 = `
+var markup38 = `
     <div class="card pad hwk" id="h-wake"></div>`;
 var kb = (b) => (b / 1000).toFixed(1) + " KB";
 var TONE = { furniture: "p-furn", page: "p-page", identity: "p-page", craft: "p-craft", threads: "p-threads", hints: "p-hints", horizon: "p-horizon" };
@@ -5608,25 +5714,25 @@ function wakeLine(w) {
 }
 function paint24(d) {
   const w = d.wake;
-  const { tone, line: line2 } = wakeLine(w);
+  const { tone, line: line3 } = wakeLine(w);
   if (!w.ok) {
-    $("h-wake").innerHTML = '<span class="hc-dot hc-' + tone + '"></span><span class="hwk-line">' + esc(line2) + "</span>";
+    $("h-wake").innerHTML = '<span class="hc-dot hc-' + tone + '"></span><span class="hwk-line">' + esc(line3) + "</span>";
     return;
   }
   const total = w.budget && w.budget > w.bytes ? w.budget : w.bytes;
   const seg = w.parts.map((p) => '<span class="wk-seg ' + (TONE[p.key] || "p-furn") + '" style="width:' + (p.bytes / total * 100).toFixed(2) + '%" title="' + esc(p.label) + ": " + kb(p.bytes) + '"></span>').join("");
   const legend = w.parts.map((p) => '<span class="wk-key"><i class="' + (TONE[p.key] || "p-furn") + '"></i>' + esc(p.label) + " <em>" + kb(p.bytes) + "</em></span>").join("") + (w.budget && w.budget > w.bytes ? '<span class="wk-key"><i class="p-room"></i>room left <em>' + kb(w.budget - w.bytes) + "</em></span>" : "");
-  $("h-wake").innerHTML = '<div class="hwk-top"><span class="hc-dot hc-' + tone + '"></span><span class="hwk-line">' + esc(line2) + "</span></div>" + '<div class="wk-bar" role="img" aria-label="' + esc(w.parts.map((p) => p.label + " " + kb(p.bytes)).join(", ")) + '">' + seg + "</div>" + '<div class="wk-legend">' + legend + "</div>";
+  $("h-wake").innerHTML = '<div class="hwk-top"><span class="hc-dot hc-' + tone + '"></span><span class="hwk-line">' + esc(line3) + "</span></div>" + '<div class="wk-bar" role="img" aria-label="' + esc(w.parts.map((p) => p.label + " " + kb(p.bytes)).join(", ")) + '">' + seg + "</div>" + '<div class="wk-legend">' + legend + "</div>";
 }
 
 // src/adapters/dashboard/web/pages/health/index.js
-var markup38 = `
-    ${markup33}
+var markup39 = `
     ${markup34}
-    ${markup37}
-    ${markup32}
-    ${markup36}
     ${markup35}
+    ${markup38}
+    ${markup33}
+    ${markup37}
+    ${markup36}
   `;
 async function paint25() {
   let d;
@@ -5646,7 +5752,7 @@ async function render7() {
 var health_default = {
   name: "health",
   mount(section) {
-    section.innerHTML = markup38;
+    section.innerHTML = markup39;
     mount14();
     mount13();
   },
@@ -5668,7 +5774,7 @@ function notHere(name) {
     render() {}
   };
 }
-var PAGES = [home_default, memories_default, subjects_default, self_default, flow_default, health_default].map((p) => showsTab(p.name) ? p : notHere(p.name));
+var PAGES = [home_default, memories_default, subjects_default, people_default, self_default, flow_default, health_default].map((p) => showsTab(p.name) ? p : notHere(p.name));
 var TABS = PAGES.map((p) => p.name);
 var PAGE2 = Object.fromEntries(PAGES.map((p) => [p.name, p]));
 
