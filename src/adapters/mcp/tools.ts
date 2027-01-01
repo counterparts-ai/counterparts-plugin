@@ -869,8 +869,10 @@ const RECALL: ToolSpec = {
       mechanizedBy: "src/adapters/mcp/deliberate.ts#provenanceParts",
     },
     {
-      claim: "Under observer stance it stands down over the wire and says so.",
-      mechanizedBy: "src/adapters/mcp/server.ts#standDown",
+      // 2026-12-31: it stood down whole until then, so a wake's footnotes named ids nothing opened.
+      claim:
+        "Under observer stance it reads and leaves no trace, and the answer says so (`observerRead`): the read itself records nothing (no count row, no quotable record, no handle resolution, nothing marked shown). A session's own log (`transcripts`, `log:`) and `last exchange` stand down there and say so.",
+      mechanizedBy: "src/adapters/mcp/server.ts#observerRead, noteRecall, noteAsked, noteHandleResolution, noteIdResolutions, lookupsFromIndex, markSeen (each skips on `observer`) + src/adapters/mcp/server.ts#standDown",
     },
   ],
   inputSchema: {
@@ -1200,8 +1202,8 @@ const CHAPTER: ToolSpec = {
     },
     {
       claim:
-        "A second call inside the same chapter continues it rather than starting another — that is what appending in the moment means, and the heading is emitted only when a new ask has opened one.",
-      mechanizedBy: "src/core/self/episodes.ts#appendChapter (opens on asks > appendedAtAsk)",
+        "A second call inside the same chapter continues it rather than starting another — that is what appending in the moment means, and the heading is emitted only when a new ask has opened one (on the remote door, which has no ask: when the day has turned).",
+      mechanizedBy: "src/core/self/episodes.ts#appendChapter (opens on asks > appendedAtAsk, or newDayOpens)",
     },
     {
       claim:
