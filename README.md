@@ -154,6 +154,9 @@ Counterparts runs).
 The hooks and the memory server start through one small shell script,
 `src/adapters/plugin-run.sh`, whose only job is to find that runtime (Bun, then Node.js,
 then the downloaded program) and start the same entry points the npm package runs.
+Their code is bundled from the TypeScript sources at each release with Bun's bundler (types
+and comments removed, not minified) and sits in `src/chunks/`; the sources, with their
+comments, are in the source repository.
 
 Dreaming, the daily consolidation, is on by default for a new install (a memory that
 already existed keeps its own setting): the first session of each day starts a background

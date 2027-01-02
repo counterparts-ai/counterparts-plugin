@@ -1,0 +1,267 @@
+// @bun
+import {
+  ADVANCED,
+  BINARY_CONNECT_REFUSAL,
+  COMMANDS,
+  COMMAND_BLURB,
+  COMMAND_DETAIL,
+  COMMAND_FLAGS,
+  COMMON_FLAGS,
+  CONSOLE_FOOTER,
+  GLOBAL_FLAGS,
+  GROUPS,
+  OWNER_OPS,
+  PENDING_COMMANDS,
+  SHORT,
+  SHORT_LIMIT,
+  UNLISTED,
+  advancedHelp,
+  commandHelp,
+  linesOf,
+  packageVersion,
+  run,
+  shortHelp,
+  unknownFlag,
+  usage,
+  versionLine
+} from "./chunk-26eed298.js";
+import"./chunk-2a5f1db1.js";
+import"./chunk-c045e954.js";
+import"./chunk-77af6749.js";
+import"./chunk-367582eb.js";
+import"./chunk-6d06cb01.js";
+import"./chunk-fba01078.js";
+import"./chunk-a81d720f.js";
+import {
+  BLOB_NAME,
+  CIPHER,
+  DASHBOARD_DEFAULT_PORT,
+  EXPORT_FORMAT,
+  EXPORT_SCRATCH_STALE_MS,
+  KDF,
+  dashboardLine,
+  decryptBundle,
+  encryptBundle,
+  exportStore,
+  sweepStaleExportScratch
+} from "./chunk-d12ba159.js";
+import"./chunk-66112583.js";
+import {
+  printDoctorReport,
+  printStatusReport
+} from "./chunk-a2f8acf4.js";
+import"./chunk-55d6ceaf.js";
+import"./chunk-5132198e.js";
+import"./chunk-07a7a325.js";
+import"./chunk-ee10cbbf.js";
+import"./chunk-411b4fc9.js";
+import"./chunk-1413eeb3.js";
+import"./chunk-b39c8301.js";
+import"./chunk-317e8952.js";
+import"./chunk-0c6a4bdd.js";
+import"./chunk-c8dc38f4.js";
+import"./chunk-380983a1.js";
+import"./chunk-975a8e5f.js";
+import"./chunk-5219d2fe.js";
+import {
+  CODEX_BINARY_CONNECT_REFUSAL,
+  KNOWN_HOSTS,
+  STORE_PREVIOUS_PARKED_KEY,
+  STORE_STARTED_BY_KEY,
+  STORE_STARTED_KEY
+} from "./chunk-77fe8dd5.js";
+import {
+  EXIT,
+  openCounterpart,
+  parse
+} from "./chunk-dde3ff31.js";
+import {
+  BLANK_INFIX,
+  OPEN_WINDOW_MS,
+  PARKED_INFIX,
+  REAL_OPS,
+  configLines,
+  confirmationWord,
+  guardedMove,
+  pairedSuffix,
+  park,
+  parkRefusal,
+  parkedPath,
+  planLines,
+  planStartFresh,
+  planUndo,
+  readLiveness,
+  rollbackLines,
+  sameFilesystemRefusal,
+  sight,
+  undoLines
+} from "./chunk-9bef5ed9.js";
+import {
+  BIN,
+  CONFIG_FILE,
+  DEFAULT_STORE_DIR,
+  DENY_KEY,
+  HOOK_SCRIPT,
+  HOSTED_DENY_URL,
+  HOST_EVENTS,
+  MCP_SCRIPT,
+  MCP_SERVER_NAME,
+  budgetRefusal,
+  configObject,
+  hostConfigBase,
+  hostMcpFile,
+  hostSettingsDir,
+  hostSettingsFiles,
+  installLayout,
+  layoutRefusal,
+  mcpCommand,
+  readHost,
+  runCommand,
+  settingsBlock,
+  shellQuote,
+  tempRoots,
+  throwawayDefaultRefusal,
+  writeOnce
+} from "./chunk-d7d09cb0.js";
+import"./chunk-5bda8ab5.js";
+import"./chunk-d2dc950b.js";
+import"./chunk-22e90a74.js";
+import"./chunk-24e47d68.js";
+import"./chunk-5ff42320.js";
+import"./chunk-9b4d69b5.js";
+import"./chunk-86544422.js";
+import"./chunk-0d94b435.js";
+import"./chunk-ebc4b707.js";
+import"./chunk-55392637.js";
+import"./chunk-7a44e632.js";
+import"./chunk-85a9ca6e.js";
+import"./chunk-dd0f420a.js";
+import {
+  assertSafeTarget,
+  snapshot,
+  snapshotName
+} from "./chunk-a28ac745.js";
+import"./chunk-e7d45d1d.js";
+import"./chunk-7de5b283.js";
+import"./chunk-8fc1e08a.js";
+import"./chunk-602bae14.js";
+import"./chunk-8578025b.js";
+import"./chunk-ade0ea37.js";
+import"./chunk-ba607c3a.js";
+import"./chunk-92f1ae95.js";
+import"./chunk-d277f789.js";
+import"./chunk-ef0f0ec8.js";
+import"./chunk-fd26aaee.js";
+import"./chunk-216c3066.js";
+import"./chunk-a586aaec.js";
+import"./chunk-c6ee7cae.js";
+import"./chunk-752a0cfc.js";
+import"./chunk-dd282404.js";
+import"./chunk-1dce11a4.js";
+import"./chunk-db8e1fe7.js";
+import"./chunk-5ec37d9b.js";
+import"./chunk-665ad052.js";
+import"./chunk-2a101a31.js";
+import"./chunk-3400e54b.js";
+import"./chunk-4497e4d3.js";
+import"./chunk-797d98c2.js";
+import"./chunk-2bd8e16b.js";
+import"./chunk-f6b7d8de.js";
+import {
+  vacuumInto
+} from "./chunk-04a2ee62.js";
+export {
+  writeOnce,
+  versionLine,
+  vacuumInto,
+  usage,
+  unknownFlag,
+  undoLines,
+  throwawayDefaultRefusal,
+  tempRoots,
+  sweepStaleExportScratch,
+  snapshotName,
+  snapshot,
+  sight,
+  shortHelp,
+  shellQuote,
+  settingsBlock,
+  sameFilesystemRefusal,
+  runCommand,
+  run,
+  rollbackLines,
+  readLiveness,
+  readHost,
+  printStatusReport,
+  printDoctorReport,
+  planUndo,
+  planStartFresh,
+  planLines,
+  parse,
+  parkedPath,
+  parkRefusal,
+  park,
+  pairedSuffix,
+  packageVersion,
+  openCounterpart,
+  mcpCommand,
+  linesOf,
+  layoutRefusal,
+  installLayout,
+  hostSettingsFiles,
+  hostSettingsDir,
+  hostMcpFile,
+  hostConfigBase,
+  guardedMove,
+  exportStore,
+  encryptBundle,
+  decryptBundle,
+  dashboardLine,
+  confirmationWord,
+  configObject,
+  configLines,
+  commandHelp,
+  budgetRefusal,
+  assertSafeTarget,
+  advancedHelp,
+  UNLISTED,
+  STORE_STARTED_KEY,
+  STORE_STARTED_BY_KEY,
+  STORE_PREVIOUS_PARKED_KEY,
+  SHORT_LIMIT,
+  SHORT,
+  REAL_OPS,
+  PENDING_COMMANDS,
+  PARKED_INFIX,
+  OWNER_OPS,
+  OPEN_WINDOW_MS,
+  MCP_SERVER_NAME,
+  MCP_SCRIPT,
+  KNOWN_HOSTS,
+  KDF,
+  HOST_EVENTS,
+  HOSTED_DENY_URL,
+  HOOK_SCRIPT,
+  GROUPS,
+  GLOBAL_FLAGS,
+  EXPORT_SCRATCH_STALE_MS,
+  EXPORT_FORMAT,
+  EXIT,
+  DENY_KEY,
+  DEFAULT_STORE_DIR,
+  DASHBOARD_DEFAULT_PORT,
+  CONSOLE_FOOTER,
+  CONFIG_FILE,
+  COMMON_FLAGS,
+  COMMAND_FLAGS,
+  COMMAND_DETAIL,
+  COMMAND_BLURB,
+  COMMANDS,
+  CODEX_BINARY_CONNECT_REFUSAL,
+  CIPHER,
+  BLOB_NAME,
+  BLANK_INFIX,
+  BINARY_CONNECT_REFUSAL,
+  BIN,
+  ADVANCED
+};
